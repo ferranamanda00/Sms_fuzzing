@@ -5,7 +5,9 @@ Repositorio de contexto para el estudio de campos SMS (3GPP TS 23.040), PDU, té
 ## Contenido
 
 - **`SMS_Formas_de_Envio_por_Campos_y_Mensaje_de_Prueba.docx`** — Documento técnico: catálogo de 25 campos SMS con secuencias TX/RX, las 6 técnicas de canal encubierto del paper de Rafique et al., formas de envío/recepción y reglas de detección.
-- **`references/`** — Fuentes primarias (6 PDF):
+- **`Conclusiones OpenCode 1.docx`** — Conclusiones sacadas de la bibliografía (canales encubiertos, capacidades y costes de V1–V6).
+- **`references/`** — Fuentes primarias (7 PDF):
+  - `SMPP_v3.4_Protocol_Implementation_for_GSM-UMTS.pdf`
   - `1783_101228.27C3.GSM-Sniffing.Nohl_Munaut.pdf`
   - `at comands.pdf`
   - `BHUSA09-Miller-FuzzingPhone-PAPER.pdf`
