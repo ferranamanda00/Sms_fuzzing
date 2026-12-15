@@ -15,6 +15,13 @@ Repositorio de contexto para el estudio de campos SMS (3GPP TS 23.040), PDU, té
   - `fuzz.pdf`
   - `rafique_covertsms.pdf`
 - **`skills/`** — Skill `3gpp-message-implementation` para implementar mensajes/procedimientos 3GPP en la pila SS7/SIGTRAN, junto con su plantilla de plan y el README del repositorio de skills.
+- **`scripts/validate_pdus.py`** — Validador (solo stdlib) de las 29 PDUs del Anexo A, las codificaciones de «mensaje de prueba» y la marca TP-SCTS.
+
+## Validación
+
+```powershell
+python scripts/validate_pdus.py
+```
 
 ## Uso
 
