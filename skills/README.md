@@ -1,5 +1,10 @@
 # Repository skills
 
+> Nota: esta skill se copió de un proyecto SS7/SIGTRAN. Las rutas
+> `documentation/`, `tools/` y `src/service/` que aparecen en la skill
+> pertenecen a ese proyecto y no existen en este repositorio; aquí se conserva
+> como referencia metodológica para el trabajo con especificaciones 3GPP.
+
 ## `3gpp-message-implementation`
 
 Use this workflow when adding a message or procedure from a 3GPP specification
