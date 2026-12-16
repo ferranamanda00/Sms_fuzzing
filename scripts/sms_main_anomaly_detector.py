@@ -1518,15 +1518,15 @@ def _cli_autotest(_args: argparse.Namespace) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="sms_forense.py",
+        prog="sms_main_anomaly_detector.py",
         description="Sistema único de análisis forense de canales ocultos SMS/GSM (V1, V2 e iMelody).",
         epilog=(
             "Ejemplos:\n"
-            "  python scripts/sms_forense.py detectar --file capturas/captura_anomalias_sms.pcap\n"
-            "  python scripts/sms_forense.py detectar --pdu \"0041...\"\n"
-            "  python scripts/sms_forense.py extraer --file capturas/captura_imelody_v4.pcap\n"
-            "  python scripts/sms_forense.py validar\n"
-            "  python scripts/sms_forense.py autotest"
+            "  python scripts/sms_main_anomaly_detector.py detectar --file capturas/captura_anomalias_sms.pcap\n"
+            "  python scripts/sms_main_anomaly_detector.py detectar --pdu \"0041...\"\n"
+            "  python scripts/sms_main_anomaly_detector.py extraer --file capturas/captura_imelody_v4.pcap\n"
+            "  python scripts/sms_main_anomaly_detector.py validar\n"
+            "  python scripts/sms_main_anomaly_detector.py autotest"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

@@ -5,7 +5,7 @@ Cubre las reglas A1, A2, A3, A7, A8, C2 y C4, y comprueba que los vectores
 descartados (V1/V2/V4, V3/V5/V6, A4-A6, A9-A10, B, C1 y C3) no alertan.
 
 Ejecutar:
-    python tests/test_vulnerabilidades.py
+    python tests/test_secondary_anomaly_detector.py
     python -m unittest discover -s tests -p "test_*.py"
 """
 
@@ -22,12 +22,12 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import sms_forense as base  # noqa: E402
-import sms_vulnerabilidades as vuln  # noqa: E402
+import sms_main_anomaly_detector as base  # noqa: E402
+import sms_secondary_anomaly_detector as vuln  # noqa: E402
 
 CAPTURE = ROOT / "capturas" / "captura_anomalias_sms.pcap"
 IMELODY_CAPTURE = ROOT / "capturas" / "captura_imelody_v4.pcap"
-TOOL = SCRIPTS / "sms_vulnerabilidades.py"
+TOOL = SCRIPTS / "sms_secondary_anomaly_detector.py"
 SCTS = bytes.fromhex("62215121436580")
 DT = bytes.fromhex("62215121446580")
 

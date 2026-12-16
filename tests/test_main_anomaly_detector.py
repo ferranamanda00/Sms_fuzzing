@@ -2,7 +2,7 @@
 """Suite de regresión del detector, extractor y validador SMS.
 
 Ejecutar:
-    python tests/test_regresion.py
+    python tests/test_main_anomaly_detector.py
     python -m unittest discover -s tests -p "test_*.py"
 """
 
@@ -20,11 +20,11 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import sms_forense as sms  # noqa: E402
+import sms_main_anomaly_detector as sms  # noqa: E402
 
 CAPTURE = ROOT / "capturas" / "captura_anomalias_sms.pcap"
 IMELODY_CAPTURE = ROOT / "capturas" / "captura_imelody_v4.pcap"
-TOOL = SCRIPTS / "sms_forense.py"
+TOOL = SCRIPTS / "sms_main_anomaly_detector.py"
 SCTS = bytes.fromhex("62215121436580")
 DT = bytes.fromhex("62215121446580")
 

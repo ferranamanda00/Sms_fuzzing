@@ -2,7 +2,7 @@
 """
 Detector de vulnerabilidades SMS/GSM complementarias.
 
-Detecta las alertas acordadas que no cubre ``sms_forense.py``:
+Detecta las alertas acordadas que no cubre ``sms_main_anomaly_detector.py``:
   A1  SMS Silencioso / Tipo 0 (TP-PID=0x40)
   A2  Replace Short Message Type 1-7 (TP-PID=0x41-0x47)
   A3  Device Triggering Short Message (TP-PID=0x48)
@@ -11,7 +11,7 @@ Detecta las alertas acordadas que no cubre ``sms_forense.py``:
   C2  UDL declara menos bytes: datos sobrantes tras TP-UD
   C4  STATUS-REPORT con UDL inconsistente o datos sobrantes
 
-Reutiliza de ``sms_forense.py`` el soporte de capturas PCAP/PCAPNG, GSMTAP,
+Reutiliza de ``sms_main_anomaly_detector.py`` el soporte de capturas PCAP/PCAPNG, GSMTAP,
 SMPP, parseo de direcciones, DCS y decodificacion de texto.
 
 Subcomandos:
@@ -31,7 +31,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-import sms_forense as base  # noqa: E402
+import sms_main_anomaly_detector as base  # noqa: E402
 
 if hasattr(sys.stdout, 'reconfigure'):
     try:
@@ -659,15 +659,15 @@ def _cli_autotest(_args: argparse.Namespace) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="sms_vulnerabilidades.py",
+        prog="sms_secondary_anomaly_detector.py",
         description=("Detector de vulnerabilidades SMS/GSM complementarias: "
                      "SMS silencioso, TP-PID especiales y anomalías de longitud "
                      "(A1, A2, A3, A7, A8, C2, C4)."),
         epilog=(
             "Ejemplos:\n"
-            "  python scripts/sms_vulnerabilidades.py detectar --file capturas/captura_anomalias_sms.pcap\n"
-            "  python scripts/sms_vulnerabilidades.py detectar --pdu \"00...\"\n"
-            "  python scripts/sms_vulnerabilidades.py autotest"
+            "  python scripts/sms_secondary_anomaly_detector.py detectar --file capturas/captura_anomalias_sms.pcap\n"
+            "  python scripts/sms_secondary_anomaly_detector.py detectar --pdu \"00...\"\n"
+            "  python scripts/sms_secondary_anomaly_detector.py autotest"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
