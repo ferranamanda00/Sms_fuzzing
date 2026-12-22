@@ -1713,7 +1713,7 @@ class SMSAnomalyDetector:
         if mti in (0, 1):
             if extra_bytes:
                 sender_name = (sender or "").strip().lower()
-                benign_service_sender = sender_name in {"whatsapp", "facebook", "instagram", "t-bank", "tbank"}
+                benign_service_sender = sender_name in {"whatsapp", "facebook", "instagram", "t-bank", "tbank", "bigo"}
                 if not benign_service_sender:
                     expected = self._expected_ud_bytes(dcs, udl)
                     _add_anomaly(
