@@ -4,7 +4,7 @@ Migración de los detectores SMS/GSM a Rust manteniendo los scripts Python en pa
 
 ## Decisiones confirmadas
 
-- Reescritura completa en Rust de ambos detectores, incluyendo todos sus subcomandos.
+- Reescritura completa en Rust del detector único, incluyendo todos sus subcomandos.
 - Salida JSON opcional: menú interactivo con flechas (valor inicial **JSON**, Enter confirma) y flags `--json` / `--no-json`.
 - Estilo de consola discreto: solo colores, símbolos y texto alineado, sin cajas, tablas ni spinners.
 - El argumento de capturas pasa de archivo individual a carpeta; por defecto se usa la carpeta del repositorio `capturas/`.
@@ -13,9 +13,8 @@ Migración de los detectores SMS/GSM a Rust manteniendo los scripts Python en pa
 
 ## Estado actual
 
-- `scripts/sms_main_anomaly_detector.py`: detecta V1, V2 y V4/iMelody; subcomandos `detectar`, `extraer`, `validar` y `autotest`.
-- `scripts/sms_secondary_anomaly_detector.py`: detecta A1, A2, A3, A7, A8, C2 y C4; subcomandos `detectar` y `autotest`.
-- `tests/test_main_anomaly_detector.py` y `tests/test_secondary_anomaly_detector.py`: 53 tests en total.
+- `scripts/sms_anomaly_detector.py`: detector único; detecta V1, V2, V4/iMelody, A1, A2, A3, A7, A8, C2 y C4; subcomandos `detectar`, `extraer`, `validar` y `autotest`.
+- `tests/test_anomaly_detector.py`: 70 tests.
 - Capturas de ejemplo en `capturas/`:
   - `captura_anomalias_sms.pcap`
   - `captura_imelody_v4.pcap`
@@ -32,7 +31,7 @@ Migración de los detectores SMS/GSM a Rust manteniendo los scripts Python en pa
 
 ## Estructura del proyecto Rust
 
-Crate único en la raíz del repositorio, con librería compartida y dos binarios:
+Crate único en la raíz del repositorio, con librería compartida y un binario:
 
 ```text
 Cargo.toml
@@ -41,12 +40,10 @@ src/
   pcap.rs          # PCAP clásico, PCAPNG, enlaces, GSMTAP y SMPP
   gsm.rs           # DCS, GSM-7, UCS-2, BCD, UDH y SCTS
   sms.rs           # Parseo común de TPDU y modelos de datos
-  main_detector.rs # V1, V2, V4, extracción y validación DOCX
-  secondary.rs     # A1, A2, A3, A7, A8, C2 y C4
+  detector.rs      # V1, V2, V4, A1, A2, A3, A7, A8, C2, C4, extracción y validación DOCX
   cli.rs           # Escaneo de carpeta, salida texto/JSON, prompt y códigos de salida
   bin/
-    sms_main_anomaly_detector.rs
-    sms_secondary_anomaly_detector.rs
+    sms_anomaly_detector.rs
 tests/
   rust_*.rs        # Tests Rust; conviven con los tests Python .py existentes
 PORTING.md
@@ -100,31 +97,30 @@ PORTING.md
 ### Estilo del informe de texto (discreto)
 
 - Sin cajas decorativas, sin tablas con bordes y sin spinners.
-- Colores y símbolos: encabezados en cian, rutas atenuadas, `ALTO`/`CRÍTICO` en rojo, `MEDIO` en amarillo, `✓` en verde y errores en rojo.
+- Colores y símbolos: encabezados en cian, rutas atenuadas, avisos en rojo, `✓` en verde y errores en rojo; sin etiquetas ni agrupaciones de riesgo.
 - Colores desactivados automáticamente si no hay terminal interactiva o si existe `NO_COLOR`.
 
 Ejemplo:
 
 ```text
-SMS Anomaly Detector · Principal (V1 · V2 · V4/iMelody)
+SMS Anomaly Detector (V1 · V2 · V4/iMelody · A1 · A2 · A3 · A7 · A8 · C2 · C4)
 Directorio: capturas
 
-captura_anomalias_sms.pcap — 5 PDUs, 3 anomalías
-  #1  V1  ALTO     ...
-  #2  V2  CRÍTICO  ...
-  #3  V4  ALTO     ...
+captura_anomalias_sms.pcap — 5 PDUs, 5 anomalías
+  [!] Paquete #1 -> V1 ...
+  [!] Paquete #2 -> V2 ...
 
-captura_imelody_v4.pcap — 4 PDUs, 0 anomalías
-  ✓ Sin anomalías
+captura_imelody_v4.pcap — 4 PDUs, 3 anomalías
+  [!] Paquete #2 -> V4 ...
 
-Resumen: 2 archivos · 9 PDUs · 3 anomalías (ALTO/CRÍTICO: 3 · MEDIO: 0)
+Resumen: 2 archivos · 9 PDUs · 8 anomalías
 ```
 
 Esquema previsto:
 
 ```json
 {
-  "tool": "sms_main_anomaly_detector",
+  "tool": "sms_anomaly_detector",
   "mode": "detectar",
   "directory": "capturas",
   "files": [
@@ -132,15 +128,13 @@ Esquema previsto:
       "path": "capturas/captura_anomalias_sms.pcap",
       "pdus_analyzed": 5,
       "anomalies": [],
-      "summary": { "total": 3, "medium": 0, "high_critical": 3 }
+      "summary": { "total": 5 }
     }
   ],
   "summary": {
     "files": 2,
     "pdus_analyzed": 9,
-    "anomalies_total": 3,
-    "medium": 0,
-    "high_critical": 3
+    "anomalies_total": 8
   },
   "errors": []
 }
@@ -150,16 +144,10 @@ Esquema previsto:
 
 ## Subcomandos a portar
 
-### `sms_main_anomaly_detector`
+### `sms_anomaly_detector`
 
-- `detectar`: análisis de capturas o `--pdu`, detección de V1, V2 y V4/iMelody.
-- `extraer`: extracción de payloads ocultos V1, V2 y V4.
-- `validar`: validación de las 29 PDUs del DOCX técnico, codificaciones y marca TP-SCTS.
-- `autotest`: pruebas internas del detector.
-
-### `sms_secondary_anomaly_detector`
-
-- `detectar`: análisis de capturas o `--pdu`, detección de:
+- `detectar`: análisis de capturas o `--pdu`, con todas las reglas tratadas por igual:
+  - V1 Single Text SMS, V2 CSMS Reference Number y V4/iMelody.
   - A1 SMS Silencioso / Tipo 0 (`TP-PID 0x40`).
   - A2 Replace Short Message Type 1–7 (`0x41–0x47`).
   - A3 Device Triggering (`0x48`).
@@ -167,6 +155,8 @@ Esquema previsto:
   - A8 ME De-personalization (`0x7E`).
   - C2 UDL con bytes sobrantes.
   - C4 STATUS-REPORT con UDL inconsistente o datos sobrantes.
+- `extraer`: extracción de payloads ocultos V1, V2, V4/iMelody y bytes sobrantes C2/C4.
+- `validar`: validación de las 29 PDUs del DOCX técnico, codificaciones y marca TP-SCTS.
 - `autotest`: pruebas internas del detector.
 
 ## Fases de implementación
@@ -174,12 +164,12 @@ Esquema previsto:
 ### Fase 1 — Toolchain y esqueleto
 
 1. Instalar y verificar `rustup`, `cargo`, `rustc` y el linker MSVC.
-2. Crear `Cargo.toml`, `src/lib.rs` y los dos binarios vacíos con la CLI base.
+2. Crear `Cargo.toml`, `src/lib.rs` y el binario vacío con la CLI base.
 3. Configurar lints en `Cargo.toml` y añadir dependencias mínimas.
 
 ### Fase 2 — Tests primero y oráculo Python
 
-1. Portar los 53 tests actuales a tests Rust manteniendo la trazabilidad con los originales.
+1. Portar los 70 tests actuales a tests Rust manteniendo la trazabilidad con los originales.
 2. Guardar salidas de referencia de los scripts Python sobre `capturas/`.
 3. Documentar en `PORTING.md` el mapa Python → Rust.
 
@@ -189,17 +179,12 @@ Esquema previsto:
 2. Parseo de TPDU, direcciones, SMSC automático, SMPP y GSMTAP.
 3. Lectura de PCAP clásico (microsegundos/nanosegundos LE/BE), PCAPNG (IDB/EPB/SPB), enlaces Ethernet/VLAN/Linux SLL/SLL2/raw IP, GSMTAP UDP/4729 y SMPP TCP 2775/3550.
 
-### Fase 4 — Detector principal
+### Fase 4 — Detector único
 
-1. Implementar V1, V2 y V4/iMelody y la correlación de flujo V2.
-2. Implementar el extractor de payloads ocultos.
+1. Implementar V1, V2, V4/iMelody, la correlación de flujo V2 y las reglas A1, A2, A3, A7, A8, C2 y C4.
+2. Implementar el extractor de payloads ocultos y los bytes sobrantes C2/C4.
 3. Portar `validar` del DOCX.
 4. Portar `autotest`.
-
-### Fase 5 — Detector secundario
-
-1. Implementar las reglas A1, A2, A3, A7, A8, C2 y C4.
-2. Portar `autotest`.
 
 ### Fase 6 — CLI común y salida
 
@@ -223,11 +208,10 @@ Comparación diferencial Rust vs Python en ambas capturas y en casos PDU/SMPP.
 
 Resultados esperados:
 
-- Detector principal sobre `captura_anomalias_sms.pcap`: 3 anomalías (0 MEDIO, 3 ALTO/CRÍTICO).
-- Detector principal sobre `captura_imelody_v4.pcap`: 0 anomalías.
-- Detector secundario sobre `captura_anomalias_sms.pcap`: 2 alertas MEDIO (C2 en paquete #4, A1 en #5).
-- Detector secundario sobre `captura_imelody_v4.pcap`: 0 alertas.
-- Los 53 tests Python existentes deben seguir pasando sin cambios.
+- Detector único sobre `captura_anomalias_sms.pcap`: 5 anomalías (V1, V2, V4 + C2 en paquete #4, A1 en #5).
+- Detector único sobre `captura_imelody_v4.pcap`: 3 anomalías V4.
+- Detector único sobre `capturas/`: 2 archivos con hallazgos, 9 PDUs, 8 anomalías.
+- Los 70 tests Python existentes deben seguir pasando sin cambios.
 
 ### Fase 8 — Documentación
 

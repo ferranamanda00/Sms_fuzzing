@@ -3,12 +3,12 @@
 Sistema único de análisis forense SMS/GSM.
 
 Reúne en un solo ejecutable el parser de PDUs/SMPP/capturas, el detector de
-canales ocultos V1, V2 y V4 (iMelody), el extractor de payloads y el validador del
-documento técnico.
+anomalías V1, V2, V4 (iMelody), A1, A2, A3, A7, A8, C2 y C4, el extractor de
+payloads y el validador del documento técnico.
 
 Subcomandos:
-  detectar  Analiza una captura PCAP/PCAPNG o una PDU hexadecimal.
-  extraer   Extrae los payloads ocultos de una captura o PDU.
+  detectar  Analiza una carpeta de capturas (por defecto capturas/) o una PDU hexadecimal.
+  extraer   Extrae los payloads ocultos de una carpeta, archivo o PDU.
   validar   Valida las PDUs y codificaciones del DOCX técnico.
   autotest  Ejecuta las pruebas internas del detector.
 """
@@ -24,6 +24,8 @@ import zipfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+import sms_cli_common as common
 
 if hasattr(sys.stdout, 'reconfigure'):
     try:
@@ -145,8 +147,8 @@ def decode_ucs2(data: bytes) -> str:
 
 
 def _add_anomaly(anomalies: List[Dict[str, str]], vector: str,
-                 risk: str, details: str) -> None:
-    anomalies.append({"vector": vector, "risk": risk, "details": details})
+                 details: str) -> None:
+    anomalies.append({"vector": vector, "details": details})
 
 
 def decode_bcd_digits(data: bytes, toa: int) -> str:
@@ -592,7 +594,6 @@ class StatefulSMSAnalyzer:
                     anomalies.append({
                         "pdu_id": f"Emisor {sender}",
                         "vector": "V2 · CSMS Reference Number (Texto ASCII Oculto)",
-                        "risk": "ALTO (Canal Encubierto Confirmado en UDH CSMS)",
                         "details": f"El campo referencia de CSMS '0x{ref_hex}' contiene texto ASCII imprimible ('{ascii_str}') en PDUs: {pdu_ids}"
                     })
         return anomalies
@@ -649,6 +650,60 @@ class SMSAnomalyDetector:
         return (False, 0, "")
 
     # ------------------------------------------------------------------
+    # Reglas TP-PID: A1, A2, A3, A7, A8
+    # ------------------------------------------------------------------
+    def _check_pid(self, pid: int, mti: int,
+                   packet_id: str) -> List[Dict[str, str]]:
+        anomalies: List[Dict[str, str]] = []
+
+        if pid == 0x40:
+            if mti == 0:
+                _add_anomaly(
+                    anomalies,
+                    "A1 · SMS Silencioso / Tipo 0 (TP-PID=0x40)",
+                    f"Mensaje Tipo 0 SMS-DELIVER detectado en {packet_id}. "
+                    "El dispositivo confirma la recepción sin mostrar ni "
+                    "notificar el mensaje al usuario.")
+            elif mti == 1:
+                _add_anomaly(
+                    anomalies,
+                    "A1 · SMS Silencioso / Tipo 0 (TP-PID=0x40)",
+                    f"TP-PID=0x40 en SMS-SUBMIT ({packet_id}). El "
+                    "comportamiento Tipo 0 se define al recibir en el ME; "
+                    "su uso en MO es inusual.")
+            else:
+                _add_anomaly(
+                    anomalies,
+                    "A1 · SMS Silencioso / Tipo 0 (TP-PID=0x40)",
+                    f"TP-PID=0x40 en SMS-STATUS-REPORT ({packet_id}).")
+        elif 0x41 <= pid <= 0x47:
+            n = pid - 0x40
+            _add_anomaly(
+                anomalies,
+                f"A2 · Replace Short Message Type {n} (TP-PID=0x{pid:02X})",
+                f"Comando de reemplazo de mensaje en memoria detectado "
+                f"(TP-PID=0x{pid:02X}) en {packet_id}.")
+        elif pid == 0x48:
+            _add_anomaly(
+                anomalies,
+                "A3 · Device Triggering Short Message (TP-PID=0x48)",
+                f"Mensaje de disparo de dispositivo IoT/M2M detectado "
+                f"(TP-PID=0x48) en {packet_id}.")
+        elif pid == 0x7D:
+            _add_anomaly(
+                anomalies,
+                "A7 · ME Data download (TP-PID=0x7D)",
+                f"TP-PID=0x7D (ME Data download) detectado en {packet_id}.")
+        elif pid == 0x7E:
+            _add_anomaly(
+                anomalies,
+                "A8 · ME De-personalization Short Message (TP-PID=0x7E)",
+                f"TP-PID=0x7E (ME De-personalization) detectado en "
+                f"{packet_id}.")
+
+        return anomalies
+
+    # ------------------------------------------------------------------
     # Inspección semántica (UDH: V1/V2 e iMelody/V4)
     # ------------------------------------------------------------------
     def _inspect_semantics(self, pid: int, dcs: int, udhi: int, user_data: bytes,
@@ -692,13 +747,11 @@ class SMSAnomalyDetector:
                         if total == 1 and seq == 1:
                             _add_anomaly(anomalies,
                                          "V1 · Single Text SMS (Abuso de UDH en SMS Único)",
-                                         "ALTO (Canal Encubierto Confirmado en Referencia)",
                                          f"UDH de CSMS presente en SMS de 1 solo fragmento (total=1, seq=1). Campo referencia oculto: 0x{ref_hex}")
                         elif total > 1 and clean_ascii(ref_bytes):
                             ascii_val = ref_bytes.decode('ascii', errors='ignore')
                             _add_anomaly(anomalies,
                                          "V2 · CSMS Reference Number (Texto ASCII Oculto)",
-                                         "ALTO (Canal Encubierto en CSMS)",
                                          f"Fragmento {seq}/{total} de CSMS lleva referencia con texto ASCII oculto: '{ascii_val}' (0x{ref_hex})")
 
                 # iMelody (V4): IEI 0x0C EMS Sound / iMelody Object
@@ -709,8 +762,7 @@ class SMSAnomalyDetector:
                         trailing = ied[end_pos:]
                         if trailing:
                             _add_anomaly(anomalies,
-                                         "V4 · Melodious Sound (Padding tras END:IMELODY en IEI 0x0C)",
-                                         "CRÍTICO (Máxima Capacidad de Canal Encubierto)",
+                                         "V4 · Melodious Sound (Padding tras END:IMELODY)",
                                          f"Detectados {len(trailing)} bytes ocultos tras el footer iMelody dentro del IEI 0x0C: 0x{trailing.hex()}")
 
             # iMelody (V4): datos ocultos tras END:IMELODY en la carga posterior al UDH
@@ -723,7 +775,6 @@ class SMSAnomalyDetector:
                     if trailing:
                         _add_anomaly(anomalies,
                                      "V4 · Melodious Sound (Padding tras END:IMELODY)",
-                                     "CRÍTICO (Máxima Capacidad de Canal Encubierto)",
                                      f"Detectados {len(trailing)} bytes ocultos tras el footer iMelody en Carga Útil post-UDH: 0x{trailing.hex()}")
 
         return anomalies, csms_info, udh_info
@@ -744,6 +795,13 @@ class SMSAnomalyDetector:
         payload = user_data
         if udhi == 1 and udh_info and udh_info.get('valid'):
             payload = udh_info['payload_after']
+            # En V4 post-UDH el texto visible termina en END:IMELODY; los bytes
+            # posteriores son el canal oculto y se muestran aparte en PAYLOAD.
+            footer_idx = payload.find(b"END:IMELODY")
+            if footer_idx != -1:
+                end = footer_idx + len(b"END:IMELODY")
+                if end < len(payload):
+                    payload = payload[:end]
         if codec == '7bit':
             if udhi == 1 and udh_info and udh_info.get('valid'):
                 udh_bits = (1 + udh_info['udhl']) * 8
@@ -807,8 +865,10 @@ class SMSAnomalyDetector:
         dcs = 0
         udl = 0
         user_data = b""
+        extra_bytes = b""
         exact_length = True
         length_ok = True
+        has_udl = False
         csms_info: Optional[Tuple[str, int, int]] = None
         udh_info: Optional[Dict[str, Any]] = None
 
@@ -840,6 +900,8 @@ class SMSAnomalyDetector:
             expected = self._expected_ud_bytes(dcs, udl)
             actual = len(raw) - idx
             user_data = raw[idx:idx + expected]
+            if actual > expected:
+                extra_bytes = raw[idx + expected:]
             if actual != expected:
                 length_ok = False
             exact_length = (actual == expected)
@@ -878,13 +940,54 @@ class SMSAnomalyDetector:
                 expected = self._expected_ud_bytes(dcs, udl)
                 actual = len(raw) - idx
                 user_data = raw[idx:idx + expected]
+                if actual > expected:
+                    extra_bytes = raw[idx + expected:]
                 if actual != expected:
                     length_ok = False
                 exact_length = (actual == expected)
             else:
                 if idx < len(raw):
+                    extra_bytes = raw[idx:]
                     length_ok = False
                 exact_length = (idx == len(raw))
+
+        # Reglas TP-PID: A1, A2, A3, A7, A8
+        anomalies.extend(self._check_pid(pid, mti, packet_id))
+
+        # Anomalías de longitud: C2 y C4
+        if mti in (0, 1):
+            if extra_bytes:
+                expected = self._expected_ud_bytes(dcs, udl)
+                _add_anomaly(
+                    anomalies,
+                    "C2 · Inconsistencia UDL (bytes sobrantes tras TP-UD)",
+                    f"UDL declara {udl} ({expected} bytes esperados), pero "
+                    f"existen bytes sobrantes ({len(extra_bytes)}): "
+                    f"0x{extra_bytes.hex()} ('{_escape_bytes(extra_bytes)}').")
+        else:
+            if has_udl:
+                expected = self._expected_ud_bytes(dcs, udl)
+                if len(user_data) < expected:
+                    _add_anomaly(
+                        anomalies,
+                        "C4 · STATUS-REPORT con UDL inconsistente (contenido truncado)",
+                        f"TP-UDL declara {udl} ({expected} bytes esperados), "
+                        f"pero solo existen {len(user_data)} bytes.")
+                elif extra_bytes:
+                    _add_anomaly(
+                        anomalies,
+                        "C4 · STATUS-REPORT con UDL inconsistente (bytes sobrantes)",
+                        f"TP-UDL declara {udl} ({expected} bytes esperados), "
+                        f"pero existen {len(user_data) + len(extra_bytes)} "
+                        f"bytes; {len(extra_bytes)} sobrantes: "
+                        f"0x{extra_bytes.hex()} ('{_escape_bytes(extra_bytes)}').")
+            elif extra_bytes:
+                _add_anomaly(
+                    anomalies,
+                    "C4 · Datos sobrantes tras STATUS-REPORT sin TP-UDL",
+                    f"Existen {len(extra_bytes)} bytes tras los campos "
+                    f"obligatorios sin TP-PI que declare TP-UDL: "
+                    f"0x{extra_bytes.hex()} ('{_escape_bytes(extra_bytes)}').")
 
         # Semántica UDH: V1/V2 e iMelody (V4)
         sem_anoms, csms_info, udh_info = self._inspect_semantics(
@@ -911,6 +1014,9 @@ class SMSAnomalyDetector:
             "udl": udl,
             "user_data_hex": user_data.hex(),
             "user_data": user_data,
+            "extra_bytes": extra_bytes,
+            "extra_hex": extra_bytes.hex(),
+            "extra_ascii": _escape_bytes(extra_bytes) if extra_bytes else "",
             "udh": udh_info,
             "csms_info": csms_info,
             "benign_text": benign_text,
@@ -993,6 +1099,17 @@ class SMSAnomalyDetector:
             return {"error": f"Cadena hexadecimal inválida: '{pdu_hex}'"}
         return self.analyze_pdu_bytes(raw, packet_id)
 
+    def analyze_file(self, path: str) -> List[Tuple[str, Dict[str, Any]]]:
+        items = parse_pcap_stream(str(path))
+        results: List[Tuple[str, Dict[str, Any]]] = []
+        for name, item in items:
+            if isinstance(item, dict):
+                res = self.analyze_smpp_message(item, name)
+            else:
+                res = self.analyze_pdu_bytes(item, name)
+            results.append((name, res))
+        return results
+
     def analyze_smpp_message(self, parsed: Dict[str, Any], packet_id: str = "SMPP") -> Dict[str, Any]:
         """Analiza un submit_sm/deliver_sm SMPP ya parseado con la misma lógica."""
         msg_type = parsed.get("type", "SMS-SUBMIT")
@@ -1005,8 +1122,10 @@ class SMSAnomalyDetector:
         srr = parsed.get("srr")
         short_message = parsed.get("short_message", b"") or b""
 
-        anomalies, csms_info, udh_info = self._inspect_semantics(
+        anomalies = self._check_pid(pid, mti, packet_id)
+        sem_anoms, csms_info, udh_info = self._inspect_semantics(
             pid, dcs, udhi, short_message, msg_type, mti, packet_id)
+        anomalies.extend(sem_anoms)
         dcs_cls = classify_dcs(dcs)
         udl = len(short_message)
         benign_text = self._decode_benign(
@@ -1029,6 +1148,9 @@ class SMSAnomalyDetector:
             "udl": udl,
             "user_data_hex": short_message.hex(),
             "user_data": short_message,
+            "extra_bytes": b"",
+            "extra_hex": "",
+            "extra_ascii": "",
             "udh": udh_info,
             "csms_info": csms_info,
             "benign_text": benign_text,
@@ -1045,28 +1167,88 @@ class SMSAnomalyDetector:
         return correlated
 
 
-def _is_severe_risk(risk: str) -> bool:
-    return risk.startswith("ALTO") or risk.startswith("CRÍTICO")
+_SCTS_HEX = "62215121436580"
+_DT_HEX = "62215121446580"
+
+
+def _test_encode_addr(digits: str) -> bytes:
+    body = digits.lstrip("+")
+    out = bytearray()
+    for i in range(0, len(body), 2):
+        lo = int(body[i])
+        hi = int(body[i + 1]) if i + 1 < len(body) else 0xF
+        out.append((hi << 4) | lo)
+    return bytes([len(body), 0x91]) + bytes(out)
+
+
+def _test_deliver(pid: int, dcs: int = 0x00, ud: bytes = b"",
+                  udl: Optional[int] = None, extra: bytes = b"") -> bytes:
+    if udl is None:
+        udl = len(ud)
+    return (b"\x00\x00" + _test_encode_addr("34600123456") +
+            bytes([pid, dcs]) + bytes.fromhex(_SCTS_HEX) +
+            bytes([udl]) + ud + extra)
+
+
+def _test_status_report(pi: int = 0x00, optional: bytes = b"",
+                        extra: bytes = b"") -> bytes:
+    return (b"\x00\x02\x00" + _test_encode_addr("34600123456") +
+            bytes.fromhex(_SCTS_HEX) + bytes.fromhex(_DT_HEX) +
+            b"\x00" + bytes([pi]) + optional + extra)
 
 
 def run_self_tests() -> bool:
-    print("[*] Ejecutando suite de pruebas de detección V1/V2/iMelody...")
-    detector = SMSAnomalyDetector(smsc_mode="auto")
+    print("[*] Ejecutando suite de pruebas de detección de anomalías SMS...")
 
-    test_vectors = [
-        ("V1 Single Text", "0041000B914306103254F6000019060804112F0101EDB27B1E569741E432082EAF97C561", "V1 · Single Text SMS"),
-        ("V2 CSMS Reference", "0041000B914306103254F60000100608044F4B0201EDB27B1E569741", "V2 · CSMS Reference Number"),
-        ("iMelody Padding (V4)", "0051000B914306103254F600040011020500454E443A494D454C4F445941424344", "V4 · Melodious Sound"),
+    test_cases = [
+        ("V1 Single Text",
+         bytes.fromhex("0041000B914306103254F6000019060804112F0101EDB27B1E569741E432082EAF97C561"),
+         "V1 · Single Text SMS"),
+        ("V2 CSMS Reference",
+         bytes.fromhex("0041000B914306103254F60000100608044F4B0201EDB27B1E569741"),
+         "V2 · CSMS Reference Number"),
+        ("iMelody Padding (V4)",
+         bytes.fromhex("0051000B914306103254F600040011020500454E443A494D454C4F445941424344"),
+         "V4 · Melodious Sound"),
+        ("A1 SMS Silencioso DELIVER",
+         _test_deliver(pid=0x40),
+         "A1 · SMS Silencioso / Tipo 0"),
+        ("A2 Replace Short Message Type 5",
+         _test_deliver(pid=0x45),
+         "A2 · Replace Short Message Type 5"),
+        ("A3 Device Triggering",
+         _test_deliver(pid=0x48),
+         "A3 · Device Triggering Short Message"),
+        ("A7 ME Data download",
+         _test_deliver(pid=0x7D),
+         "A7 · ME Data download"),
+        ("A8 ME De-personalization",
+         _test_deliver(pid=0x7E),
+         "A8 · ME De-personalization Short Message"),
+        ("C2 UDL con bytes sobrantes",
+         _test_deliver(pid=0x00, dcs=0x04, ud=b"OK", udl=2,
+                       extra=bytes.fromhex("DEADBEEF")),
+         "C2 · Inconsistencia UDL"),
+        ("C4 STATUS-REPORT truncado",
+         _test_status_report(pi=0x04, optional=bytes([5]) + b"AB"),
+         "C4 · STATUS-REPORT con UDL inconsistente"),
     ]
 
     all_passed = True
-    for name, pdu_hex, expected_vector in test_vectors:
-        res = detector.analyze_pdu_hex(pdu_hex, name)
-        found = any(expected_vector in a["vector"] for a in res.get("anomalies", []))
+    for name, pdu, expected_vector in test_cases:
+        detector = SMSAnomalyDetector(smsc_mode="auto")
+        res = detector.analyze_pdu_bytes(pdu, name)
+        if "error" in res:
+            print(f"  [FAIL] Test '{name}': error de parseo ({res['error']}).")
+            all_passed = False
+            continue
+        found = any(expected_vector in a["vector"]
+                    for a in res.get("anomalies", []))
         if found:
             print(f"  [OK] Test '{name}': Detectado correctamente.")
         else:
-            print(f"  [FAIL] Test '{name}': No se detectó la anomalía esperada '{expected_vector}' ({res}).")
+            print(f"  [FAIL] Test '{name}': No se detectó la anomalía esperada "
+                  f"'{expected_vector}' ({res.get('anomalies')}).")
             all_passed = False
 
     return all_passed
@@ -1124,6 +1306,7 @@ class CovertPayloadExtractor:
             "dcs": res.get("dcs", "0x00"),
             "udl": res.get("udl", 0),
             "vector": "Sin anomalía detectada",
+            "location": "",
             "covert_payload_hex": "",
             "covert_payload_ascii": "",
             "mechanism": "",
@@ -1131,11 +1314,13 @@ class CovertPayloadExtractor:
             "anomalies": anomalies,
         }
 
-        # Prioridad para el vector principal: iMelody (V4) > V2 > V1.
+        # Prioridad del vector mostrado: iMelody (V4) > V2 > V1 > C2/C4 > otras.
         def find_anomaly(prefix: str, contains: Optional[str] = None) -> Optional[Dict[str, str]]:
             for a in anomalies:
                 if a.get("vector", "").startswith(prefix):
-                    if contains is None or contains in a["vector"]:
+                    if (contains is None
+                            or contains in a.get("vector", "")
+                            or contains in a.get("details", "")):
                         return a
             return None
 
@@ -1155,26 +1340,32 @@ class CovertPayloadExtractor:
 
         if v4_any:
             hidden = b""
-            iei_0c = None
+            iei_0c_trailing = None
+            iei_0c_visible = None
             for ie in ies:
                 if ie["iei"] == 0x0C and b"END:IMELODY" in ie["ied"]:
                     footer_idx = ie["ied"].find(b"END:IMELODY")
-                    iei_0c = ie["ied"][footer_idx + len(b"END:IMELODY"):]
+                    end = footer_idx + len(b"END:IMELODY")
+                    iei_0c_visible = ie["ied"][:end]
+                    iei_0c_trailing = ie["ied"][end:]
                     break
-            if "IEI 0x0C" in v4_any.get("vector", "") and iei_0c is not None:
-                hidden = iei_0c
+            if v4_iei is not None and iei_0c_trailing is not None:
+                hidden = iei_0c_trailing
+                info["location"] = "IEI 0x0C (UDH)"
+                if iei_0c_visible:
+                    info["benign_text"] = iei_0c_visible.decode("latin-1", errors="replace")
             else:
                 footer_idx = payload_after_udh.find(b"END:IMELODY")
                 if footer_idx != -1:
                     hidden = payload_after_udh[footer_idx + len(b"END:IMELODY"):]
-                elif iei_0c:
-                    hidden = iei_0c
+                elif iei_0c_trailing:
+                    hidden = iei_0c_trailing
+                info["location"] = "Carga útil post-UDH"
             info["vector"] = v4_any["vector"]
             info["covert_payload_hex"] = hidden.hex().upper()
             info["covert_payload_ascii"] = _escape_bytes(hidden)
             info["mechanism"] = (
-                f"Incrustados {len(hidden)} bytes de datos ocultos tras el pie de página "
-                f"iMelody 'END:IMELODY' ({v4_any.get('details', '')})."
+                f"{len(hidden)} bytes ocultos tras END:IMELODY en {info['location']}."
             )
         elif v2:
             ie = concat_ie()
@@ -1194,6 +1385,7 @@ class CovertPayloadExtractor:
             ref_hex = ref_bytes.hex().upper()
             ascii_val = ref_bytes.decode('ascii', errors='ignore')
             info["vector"] = v2["vector"]
+            info["location"] = "UDH Reference Number"
             info["covert_payload_hex"] = ref_hex
             info["covert_payload_ascii"] = ascii_val
             info["mechanism"] = (
@@ -1211,12 +1403,33 @@ class CovertPayloadExtractor:
                 except Exception:
                     ref_bytes = b""
             info["vector"] = v1["vector"]
+            info["location"] = "UDH Reference Number"
             info["covert_payload_hex"] = ref_bytes.hex().upper()
             info["covert_payload_ascii"] = _escape_bytes(ref_bytes)
             info["mechanism"] = (
                 f"Incrustados {len(ref_bytes)} bytes secretos en el campo Reference Number "
                 "del UDH (total=1, seq=1)."
             )
+        elif find_anomaly("C2") or find_anomaly("C4"):
+            c_anom = find_anomaly("C2") or find_anomaly("C4")
+            extra_bytes = res.get("extra_bytes") or b""
+            info["vector"] = c_anom["vector"]
+            if c_anom["vector"].startswith("C2"):
+                info["location"] = "Bytes sobrantes tras TP-UD"
+            elif extra_bytes:
+                info["location"] = "Bytes sobrantes tras STATUS-REPORT"
+            else:
+                info["location"] = "Campos obligatorios STATUS-REPORT"
+            info["covert_payload_hex"] = extra_bytes.hex().upper()
+            info["covert_payload_ascii"] = _escape_bytes(extra_bytes) if extra_bytes else ""
+            if extra_bytes:
+                info["mechanism"] = (
+                    f"{len(extra_bytes)} bytes sobrantes fuera del TP-UD."
+                )
+        elif anomalies:
+            info["vector"] = anomalies[0].get("vector", "Sin anomalía detectada")
+            if info["vector"].startswith("A"):
+                info["location"] = "TP-PID (cabecera TPDU)"
 
         return info
 
@@ -1317,107 +1530,374 @@ def decode_scts(hex_bytes: str) -> str:
     )
 
 
-def _cli_detectar(args: argparse.Namespace) -> int:
-    if not args.pdu and not args.file:
-        print("[!] Debes indicar --file o --pdu.", file=sys.stderr)
-        return 1
+# ----------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------
 
+TOOL_NAME = "sms_anomaly_detector"
+MAIN_TITLE = "SMS Anomaly Detector (V1 · V2 · V4/iMelody · A1 · A2 · A3 · A7 · A8 · C2 · C4)"
+
+
+def _anomaly_entries_from_result(packet_id: str, res: Dict[str, Any]) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    for a in res.get("anomalies", []):
+        entries.append({
+            "packet": packet_id,
+            "vector": a.get("vector", ""),
+            "details": a.get("details", ""),
+            "type": res.get("type"),
+            "pid": res.get("pid"),
+            "dcs": res.get("dcs"),
+            "correlated": False,
+        })
+    return entries
+
+
+def _correlation_entries(corr: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    for ca in corr:
+        entries.append({
+            "packet": ca.get("pdu_id", ""),
+            "vector": ca.get("vector", ""),
+            "details": ca.get("details", ""),
+            "type": None,
+            "pid": None,
+            "dcs": None,
+            "correlated": True,
+        })
+    return entries
+
+
+def _entries_summary(entries: List[Dict[str, Any]]) -> Dict[str, int]:
+    return {"total": len(entries)}
+
+
+def _print_extracted_item(info: Dict[str, Any], pal: common.Palette) -> None:
+    print("-" * 75)
+    print(f"{pal.bold('PACKET / PDU')}  : {info['packet']} [{info['type']}] -> Destino/Origen: {info['address']}")
+    print(f"{pal.bold('VECTOR CANAL')}  : {info['vector']}")
+    print(f"{pal.bold('UBICACIÓN')}     : {info.get('location') or 'N/A'}")
+    print(f"{pal.bold('PAYLOAD HEX')}   : {_fmt_hex(info['covert_payload_hex'])}")
+    print(f"{pal.bold('PAYLOAD ASCII')} : '{info['covert_payload_ascii']}'")
+    visible = info.get('benign_text') or ''
+    if visible:
+        print(f"{pal.bold('TEXTO VISIBLE')} : \"{visible}\"")
+    else:
+        print(f"{pal.bold('TEXTO VISIBLE')} : N/A")
+    print("-" * 75 + "\n")
+
+
+def _print_correlation_stext(corr: List[Dict[str, Any]], pal: common.Palette) -> None:
+    if not corr:
+        return
+    print("=" * 75)
+    print(pal.cyan("      ANOMALÍAS POR CORRELACIÓN DE FLUJO (V2)"))
+    print("=" * 75)
+    for ca in corr:
+        print(f"- {ca['pdu_id']} -> {ca['vector']}")
+        print(f"  Detalle: {ca['details']}\n")
+
+
+def _has_extraction_finding(info: Dict[str, Any]) -> bool:
+    return bool(info.get("anomalies")) or bool(info.get("covert_payload_hex"))
+
+
+def _resolve_capture_paths(args: argparse.Namespace) -> Tuple[Optional[List[Path]], Optional[Path], Optional[Path], Optional[str]]:
+    """Devuelve (paths, directory, single_file, error)."""
+    if args.file:
+        single_file = Path(args.file).expanduser()
+        if not single_file.exists() or not single_file.is_file():
+            return None, None, single_file, f"No existe el archivo: {single_file}"
+        return [single_file], single_file.parent, single_file, None
+    directory = common.resolve_capture_dir(args.directory)
+    try:
+        paths = common.list_capture_files(directory)
+    except (FileNotFoundError, NotADirectoryError, OSError) as exc:
+        return None, directory, None, str(exc)
+    return paths, directory, None, None
+
+
+def _cli_detectar(args: argparse.Namespace) -> int:
+    out_mode = common.determine_output_mode(args)
+    pal = common.Palette(out_mode == common.OUTPUT_TEXT and common.colors_enabled())
     detector = SMSAnomalyDetector(smsc_mode=args.smsc)
 
     if args.pdu:
         res = detector.analyze_pdu_hex(args.pdu, "PDU-CLI")
         if "error" in res:
-            print(f"[!] Error al analizar la PDU: {res['error']}")
+            if out_mode == common.OUTPUT_JSON:
+                common.emit_json({
+                    "tool": TOOL_NAME,
+                    "mode": "detectar",
+                    "pdu": args.pdu,
+                    "result": None,
+                    "anomalies": [],
+                    "summary": {"total": 0},
+                    "errors": [res["error"]],
+                })
+            else:
+                print(f"[!] Error al analizar la PDU: {res['error']}", file=sys.stderr)
             return 1
         corr = detector.finalize_correlation()
-        print("\n=== INFORME DE ANÁLISIS PDU ===")
-        print(f"Tipo: {res.get('type')}, SMSC: {res.get('smsc')}, Emisor: {res.get('sender')}, Receptor: {res.get('recipient')}")
-        print(f"TP-PID: {res.get('pid')}, TP-DCS: {res.get('dcs')}, UDL: {res.get('udl')}")
-        all_anoms = list(res.get("anomalies", [])) + list(corr)
-        if not all_anoms:
-            print("[+] No se detectaron anomalías en la PDU.")
-        for a in all_anoms:
-            print(f"\n[!] ANOMALÍA DETECTADA: {a['vector']}")
-            print(f"    Riesgo: {a['risk']}")
-            print(f"    Detalle: {a['details']}")
-        return 0
+        entries = _anomaly_entries_from_result("PDU-CLI", res) + _correlation_entries(corr)
+        summary = _entries_summary(entries)
+        if out_mode == common.OUTPUT_JSON:
+            common.emit_json({
+                "tool": TOOL_NAME,
+                "mode": "detectar",
+                "pdu": args.pdu,
+                "result": {
+                    "type": res.get("type"),
+                    "smsc": res.get("smsc"),
+                    "sender": res.get("sender"),
+                    "recipient": res.get("recipient"),
+                    "pid": res.get("pid"),
+                    "dcs": res.get("dcs"),
+                    "udl": res.get("udl"),
+                },
+                "anomalies": entries,
+                "summary": summary,
+                "errors": [],
+            })
+        else:
+            print(f"\n{pal.cyan('=== INFORME DE ANÁLISIS PDU ===')}")
+            print(f"Tipo: {res.get('type')}, SMSC: {res.get('smsc')}, Emisor: {res.get('sender')}, Receptor: {res.get('recipient')}")
+            print(f"TP-PID: {res.get('pid')}, TP-DCS: {res.get('dcs')}, UDL: {res.get('udl')}")
+            if not entries:
+                print(pal.green("[+] No se detectaron anomalías en la PDU."))
+            for entry in entries:
+                print(f"\n{pal.red('[!]')} ANOMALÍA DETECTADA: {entry['vector']}")
+                print(f"    Detalle: {entry['details']}")
+        return 2 if entries else 0
 
-    print(f"[*] Analizando archivo de tráfico: {args.file}...")
-    try:
-        items = parse_pcap_stream(args.file)
-        print(f"[*] Procesando {len(items)} tramas/stream extraídos...")
-        analyzed_count = 0
-        severe_anomalies_count = 0
-        medium_anomalies_count = 0
+    paths, directory, single_file, error = _resolve_capture_paths(args)
+    if error or paths is None:
+        if out_mode == common.OUTPUT_JSON:
+            common.emit_json({
+                "tool": TOOL_NAME,
+                "mode": "detectar",
+                "directory": str(directory) if directory is not None else None,
+                "files": [],
+                "summary": {"files": 0, "files_with_findings": 0, "pdus_analyzed": 0,
+                            "anomalies_total": 0},
+                "errors": [error or "No se pudieron cargar capturas"],
+            })
+        else:
+            print(f"{pal.red('[!]')} {error}", file=sys.stderr)
+        return 1
+
+    is_folder_scan = single_file is None
+    if out_mode == common.OUTPUT_TEXT:
+        print(pal.cyan(MAIN_TITLE))
+        if is_folder_scan:
+            print(f"{pal.dim('Directorio:')} {directory}")
+        else:
+            print(f"{pal.dim('Archivo:')} {single_file}")
+        print()
+
+    file_records: List[Dict[str, Any]] = []
+    global_errors: List[Dict[str, str]] = []
+    files_analyzed = 0
+    total_pdus_analyzed = 0
+
+    for path in paths:
+        if is_folder_scan:
+            fmt_error = common.capture_format_error(path)
+            if fmt_error:
+                global_errors.append({"file": str(path), "error": fmt_error})
+                if out_mode == common.OUTPUT_TEXT:
+                    print(f"{pal.red('[!]')} {path}: {fmt_error}", file=sys.stderr)
+                continue
+        file_record: Dict[str, Any] = {
+            "path": str(path),
+            "pdus_analyzed": 0,
+            "anomalies": [],
+            "errors": [],
+            "summary": {},
+        }
+        file_detector = SMSAnomalyDetector(smsc_mode=args.smsc)
+        try:
+            items = parse_pcap_stream(str(path))
+        except Exception as exc:
+            global_errors.append({"file": str(path), "error": str(exc)})
+            if out_mode == common.OUTPUT_TEXT:
+                print(f"{pal.red('[!]')} {path}: {exc}", file=sys.stderr)
+            continue
 
         for p_id, item in items:
             if isinstance(item, dict):
-                res = detector.analyze_smpp_message(item, p_id)
+                res = file_detector.analyze_smpp_message(item, p_id)
             else:
-                res = detector.analyze_pdu_bytes(item, p_id)
-
+                res = file_detector.analyze_pdu_bytes(item, p_id)
             if "error" in res:
-                print(f"[-] {p_id}: Error de parseo - {res['error']}")
+                file_record["errors"].append({"packet": p_id, "error": res["error"]})
                 continue
+            file_record["pdus_analyzed"] += 1
+            file_record["anomalies"].extend(_anomaly_entries_from_result(p_id, res))
 
-            analyzed_count += 1
-            anoms = res.get("anomalies", [])
-            if anoms:
-                print(f"\n[!] {p_id} -> Coincidencia PDU ({res['type']} PID:{res['pid']} DCS:{res['dcs']}):")
-                for a in anoms:
-                    if _is_severe_risk(a["risk"]):
-                        severe_anomalies_count += 1
-                    else:
-                        medium_anomalies_count += 1
-                    print(f"    - {a['vector']} [{a['risk']}]: {a['details']}")
+        corr = file_detector.finalize_correlation()
+        if corr:
+            file_record["anomalies"].extend(_correlation_entries(corr))
+        file_record["summary"] = _entries_summary(file_record["anomalies"])
+        files_analyzed += 1
+        total_pdus_analyzed += file_record["pdus_analyzed"]
 
-        corr_anoms = detector.finalize_correlation()
-        if corr_anoms:
-            print("\n=== ANOMALÍAS DETECTADAS POR CORRELACIÓN DE FLUJO ===")
-            for ca in corr_anoms:
-                if _is_severe_risk(ca["risk"]):
-                    severe_anomalies_count += 1
-                else:
-                    medium_anomalies_count += 1
-                print(f"[!] {ca['pdu_id']} -> {ca['vector']} [{ca['risk']}]: {ca['details']}")
+        has_content = bool(file_record["anomalies"] or file_record["errors"])
+        if has_content:
+            file_records.append(file_record)
+        if out_mode == common.OUTPUT_TEXT and has_content:
+            summary = file_record["summary"]
+            print(f"{pal.cyan(path.name)} {pal.dim('—')} {file_record['pdus_analyzed']} PDUs, {summary['total']} anomalías")
+            for parse_err in file_record["errors"]:
+                print(f"  {pal.dim('[-]')} {parse_err['packet']}: Error de parseo - {parse_err['error']}")
+            if file_record["anomalies"]:
+                for entry in file_record["anomalies"]:
+                    print(
+                        f"  {pal.red('[!]')} {entry['packet']} -> {entry['vector']}: "
+                        f"{entry['details']}"
+                    )
+            elif not file_record["errors"]:
+                print(f"  {pal.green('✓')} Sin anomalías")
+            print()
 
-        print("\n=== RESUMEN DE ANÁLISIS ===")
-        print(f"PDUs analizadas con éxito: {analyzed_count}")
-        print(f"Anomalías totales registradas: {len(detector.anomalies_found)}")
-        print(f"Anomalías de riesgo MEDIO: {medium_anomalies_count}")
-        print(f"Anomalías de riesgo ALTO/CRÍTICO: {severe_anomalies_count}")
+    if out_mode == common.OUTPUT_TEXT and not file_records:
+        print(pal.green("✓ Sin anomalías"))
 
-        return 2 if (severe_anomalies_count > 0 or medium_anomalies_count > 0) else 0
-    except Exception as e:
-        print(f"[!] Error crítico al procesar el archivo: {e}")
+    total_entries = [a for fr in file_records for a in fr["anomalies"]]
+    total_summary = _entries_summary(total_entries)
+    summary_payload = {
+        "files": files_analyzed,
+        "files_with_findings": sum(1 for fr in file_records if fr["anomalies"]),
+        "pdus_analyzed": total_pdus_analyzed,
+        "anomalies_total": total_summary["total"],
+    }
+
+    if out_mode == common.OUTPUT_JSON:
+        payload: Dict[str, Any] = {
+            "tool": TOOL_NAME,
+            "mode": "detectar",
+            "directory": str(directory) if is_folder_scan else None,
+            "files": file_records,
+            "summary": summary_payload,
+            "errors": global_errors,
+        }
+        if single_file is not None:
+            payload["file"] = str(single_file)
+        common.emit_json(payload)
+    else:
+        print(f"{pal.cyan('=== RESUMEN DE ANÁLISIS ===')}")
+        print(f"Archivos analizados: {summary_payload['files']}")
+        print(f"Archivos con hallazgos: {summary_payload['files_with_findings']}")
+        print(f"PDUs analizadas con éxito: {summary_payload['pdus_analyzed']}")
+        print(f"Anomalías totales registradas: {summary_payload['anomalies_total']}")
+
+    if global_errors:
         return 1
+    return 2 if summary_payload["anomalies_total"] > 0 else 0
 
 
 def _cli_extraer(args: argparse.Namespace) -> int:
-    extractor = CovertPayloadExtractor(smsc_mode=args.smsc)
+    out_mode = common.determine_output_mode(args)
+    pal = common.Palette(out_mode == common.OUTPUT_TEXT and common.colors_enabled())
+    title = "EXTRACTOR FORENSE DE CARGAS OCULTAS EN SMS / GSM"
 
     if args.pdu:
-        print("=" * 75)
-        print("      EXTRACTOR FORENSE DE CARGAS OCULTAS EN SMS / GSM (PDU)")
-        print("=" * 75)
+        extractor = CovertPayloadExtractor(smsc_mode=args.smsc)
         res = extractor.detector.analyze_pdu_hex(args.pdu, "PDU-CLI")
         info = extractor.build_info(res, "PDU-CLI")
         if "error" in info:
-            print(f"[-] PDU-CLI: Error - {info['error']}")
+            if out_mode == common.OUTPUT_JSON:
+                common.emit_json({
+                    "tool": TOOL_NAME,
+                    "mode": "extraer",
+                    "pdu": args.pdu,
+                    "items": [],
+                    "correlation": [],
+                    "summary": {"files": 0, "files_with_findings": 0,
+                                "pdus_analyzed": 0, "items": 0,
+                                "correlated_anomalies": 0},
+                    "errors": [info["error"]],
+                })
+            else:
+                print(f"{pal.dim('[-]')} PDU-CLI: Error - {info['error']}", file=sys.stderr)
             return 1
-        items = [("PDU-CLI", info)]
-    else:
+        corr = extractor.detector.finalize_correlation()
+        items = [info] if _has_extraction_finding(info) else []
+        if out_mode == common.OUTPUT_JSON:
+            common.emit_json({
+                "tool": TOOL_NAME,
+                "mode": "extraer",
+                "pdu": args.pdu,
+                "items": items,
+                "correlation": corr,
+                "summary": {"files": 0, "files_with_findings": 0,
+                            "pdus_analyzed": 1, "items": len(items),
+                            "correlated_anomalies": len(corr)},
+                "errors": [],
+            })
+        else:
+            print("=" * 75)
+            print(pal.cyan(f"      {title} (PDU)"))
+            print("=" * 75)
+            if items:
+                _print_extracted_item(items[0], pal)
+            else:
+                print(pal.green("Sin hallazgos que extraer."))
+            _print_correlation_stext(corr, pal)
+        return 0
+
+    paths, directory, single_file, error = _resolve_capture_paths(args)
+    if error or paths is None:
+        if out_mode == common.OUTPUT_JSON:
+            common.emit_json({
+                "tool": TOOL_NAME,
+                "mode": "extraer",
+                "directory": str(directory) if directory is not None else None,
+                "files": [],
+                "summary": {"files": 0, "files_with_findings": 0,
+                            "pdus_analyzed": 0, "items": 0,
+                            "correlated_anomalies": 0},
+                "errors": [error or "No se pudieron cargar capturas"],
+            })
+        else:
+            print(f"{pal.red('[!]')} {error}", file=sys.stderr)
+        return 1
+
+    is_folder_scan = single_file is None
+    if out_mode == common.OUTPUT_TEXT:
+        print("=" * 75)
+        print(pal.cyan(f"      {title} (PCAP PDU)"))
+        print("=" * 75)
+        if is_folder_scan:
+            print(f"{pal.dim('[*]')} Carpeta analizada: {directory}\n")
+        else:
+            print(f"{pal.dim('[*]')} Archivo analizado: {single_file}\n")
+
+    file_records: List[Dict[str, Any]] = []
+    global_errors: List[Dict[str, str]] = []
+    files_analyzed = 0
+    total_pdus_analyzed = 0
+
+    for path in paths:
+        if is_folder_scan:
+            fmt_error = common.capture_format_error(path)
+            if fmt_error:
+                global_errors.append({"file": str(path), "error": fmt_error})
+                if out_mode == common.OUTPUT_TEXT:
+                    print(f"{pal.red('[!]')} {path}: {fmt_error}", file=sys.stderr)
+                continue
+        extractor = CovertPayloadExtractor(smsc_mode=args.smsc)
         try:
-            pkts = parse_pcap_stream(args.file)
-        except Exception as e:
-            print(f"[!] Error al leer la captura: {e}")
-            return 1
-        print("=" * 75)
-        print("      EXTRACTOR FORENSE DE CARGAS OCULTAS EN SMS / GSM (PCAP PDU)")
-        print("=" * 75)
-        print(f"[*] Archivo analizado: {args.file}")
-        print(f"[*] Total de paquetes extraídos: {len(pkts)}\n")
-        items = []
+            pkts = parse_pcap_stream(str(path))
+        except Exception as exc:
+            global_errors.append({"file": str(path), "error": str(exc)})
+            if out_mode == common.OUTPUT_TEXT:
+                print(f"{pal.red('[!]')} {path}: {exc}", file=sys.stderr)
+            continue
+
+        items: List[Dict[str, Any]] = []
+        parse_errors: List[Dict[str, str]] = []
+        analyzed_count = 0
         for p_name, item in pkts:
             if isinstance(item, dict):
                 res = extractor.detector.analyze_smpp_message(item, p_name)
@@ -1425,36 +1905,82 @@ def _cli_extraer(args: argparse.Namespace) -> int:
                 res = extractor.detector.analyze_pdu_bytes(item, p_name)
             info = extractor.build_info(res, p_name)
             if "error" in info:
-                print(f"[-] {p_name}: Error - {info['error']}")
+                parse_errors.append({"packet": p_name, "error": info["error"]})
                 continue
-            items.append((p_name, info))
+            analyzed_count += 1
+            if _has_extraction_finding(info):
+                items.append(info)
 
-    for p_name, info in items:
-        print("-" * 75)
-        print(f"PACKET / PDU : {info['packet']} [{info['type']}] -> Destino/Origen: {info['address']}")
-        print(f"VECTOR CANAL  : {info['vector']}")
-        print(f"MECANISMO     : {info['mechanism']}")
-        print(f"PAYLOAD HEX   : {_fmt_hex(info['covert_payload_hex'])}")
-        print(f"PAYLOAD ASCII : '{info['covert_payload_ascii']}'")
-        if info['benign_text']:
-            print(f"TEXTO VISIBLE : \"{info['benign_text']}\"")
-        print("-" * 75 + "\n")
+        corr = extractor.detector.finalize_correlation()
+        file_record = {
+            "path": str(path),
+            "pdus_analyzed": analyzed_count,
+            "items": items,
+            "correlation": corr,
+            "errors": parse_errors,
+        }
+        files_analyzed += 1
+        total_pdus_analyzed += analyzed_count
+        has_content = bool(items or corr or parse_errors)
+        if has_content:
+            file_records.append(file_record)
 
-    corr = extractor.detector.finalize_correlation()
-    if corr:
-        print("=" * 75)
-        print("      ANOMALÍAS POR CORRELACIÓN DE FLUJO (V2)")
-        print("=" * 75)
-        for ca in corr:
-            print(f"- {ca['pdu_id']} -> {ca['vector']}")
-            print(f"  Riesgo : {ca['risk']}")
-            print(f"  Detalle: {ca['details']}\n")
-    return 0
+        if out_mode == common.OUTPUT_TEXT and has_content:
+            print(f"{pal.cyan(path.name)} {pal.dim('—')} {analyzed_count} PDUs, {len(items)} items con hallazgos")
+            for parse_err in parse_errors:
+                print(f"  {pal.dim('[-]')} {parse_err['packet']}: Error - {parse_err['error']}")
+            for info in items:
+                _print_extracted_item(info, pal)
+            _print_correlation_stext(corr, pal)
+
+    if out_mode == common.OUTPUT_TEXT and not file_records:
+        print(pal.green("Sin hallazgos que extraer."))
+
+    total_items = sum(len(fr["items"]) for fr in file_records)
+    total_corr = sum(len(fr["correlation"]) for fr in file_records)
+    summary_payload = {
+        "files": files_analyzed,
+        "files_with_findings": sum(1 for fr in file_records if fr["items"] or fr["correlation"]),
+        "pdus_analyzed": total_pdus_analyzed,
+        "items": total_items,
+        "correlated_anomalies": total_corr,
+    }
+
+    if out_mode == common.OUTPUT_JSON:
+        payload = {
+            "tool": TOOL_NAME,
+            "mode": "extraer",
+            "directory": str(directory) if is_folder_scan else None,
+            "files": file_records,
+            "summary": summary_payload,
+            "errors": global_errors,
+        }
+        if single_file is not None:
+            payload["file"] = str(single_file)
+        common.emit_json(payload)
+    else:
+        print(f"Resumen: {summary_payload['files']} archivos · "
+              f"{summary_payload['pdus_analyzed']} PDUs · "
+              f"{summary_payload['items']} items extraídos · "
+              f"{summary_payload['correlated_anomalies']} correlaciones")
+
+    return 1 if global_errors else 0
 
 
 def _cli_validar(args: argparse.Namespace) -> int:
+    out_mode = common.determine_output_mode(args)
     if not args.docx.exists():
-        print(f"ERROR: no existe {args.docx}", file=sys.stderr)
+        if out_mode == common.OUTPUT_JSON:
+            common.emit_json({
+                "tool": TOOL_NAME,
+                "mode": "validar",
+                "ok": False,
+                "cases": 0,
+                "checked": 0,
+                "errors": [f"no existe {args.docx}"],
+            })
+        else:
+            print(f"ERROR: no existe {args.docx}", file=sys.stderr)
         return 2
 
     paras = extract_paragraphs(args.docx)
@@ -1498,17 +2024,29 @@ def _cli_validar(args: argparse.Namespace) -> int:
     if "2026-12-15 12:34:56 +02:00" not in full_text:
         errors.append("no aparece la marca TP-SCTS esperada en el documento")
 
-    if errors:
+    if out_mode == common.OUTPUT_JSON:
+        common.emit_json({
+            "tool": TOOL_NAME,
+            "mode": "validar",
+            "ok": not errors,
+            "cases": len(cases),
+            "checked": checked,
+            "errors": errors,
+        })
+    elif errors:
         print("FALLOS:", file=sys.stderr)
         for e in errors:
             print(f"  - {e}", file=sys.stderr)
+
+    if errors:
         return 1
 
-    print(
-        f"OK: {len(cases)} PDUs del Anexo A revisadas "
-        f"({checked} con AT+CMGS), longitudes coherentes; "
-        "codificaciones de referencia y TP-SCTS verificados."
-    )
+    if out_mode != common.OUTPUT_JSON:
+        print(
+            f"OK: {len(cases)} PDUs del Anexo A revisadas "
+            f"({checked} con AT+CMGS), longitudes coherentes; "
+            "codificaciones de referencia y TP-SCTS verificados."
+        )
     return 0
 
 
@@ -1518,42 +2056,98 @@ def _cli_autotest(_args: argparse.Namespace) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="sms_main_anomaly_detector.py",
-        description="Sistema único de análisis forense de canales ocultos SMS/GSM (V1, V2 e iMelody).",
+        prog="sms_anomaly_detector.py",
+        description="Sistema único de análisis forense de anomalías SMS/GSM (V1, V2, V4/iMelody, A1, A2, A3, A7, A8, C2 y C4).",
         epilog=(
             "Ejemplos:\n"
-            "  python scripts/sms_main_anomaly_detector.py detectar --file capturas/captura_anomalias_sms.pcap\n"
-            "  python scripts/sms_main_anomaly_detector.py detectar --pdu \"0041...\"\n"
-            "  python scripts/sms_main_anomaly_detector.py extraer --file capturas/captura_imelody_v4.pcap\n"
-            "  python scripts/sms_main_anomaly_detector.py validar\n"
-            "  python scripts/sms_main_anomaly_detector.py autotest"
+            "  python scripts/sms_anomaly_detector.py detectar\n"
+            "  python scripts/sms_anomaly_detector.py detectar --dir capturas --json\n"
+            "  python scripts/sms_anomaly_detector.py detectar --pdu \"0041...\"\n"
+            "  python scripts/sms_anomaly_detector.py extraer --dir capturas\n"
+            "  python scripts/sms_anomaly_detector.py validar --json\n"
+            "  python scripts/sms_anomaly_detector.py autotest\n\n"
+            "Notas:\n"
+            "  - Si no se indica --dir ni --file, se analiza la carpeta capturas/.\n"
+            "  - --file y --pdu están pensados para un único origen; --file es obsoleto.\n"
+            "  - Si no se pasa --json ni --no-json y la terminal es interactiva, se\n"
+            "    muestra un menú con flechas (JSON preseleccionado, Enter confirma).\n"
+            "    En pipes/tests no se pregunta y se usa texto.\n"
+            "  - Códigos de salida: 0 sin anomalías, 2 con anomalías, 1 error.\n"
+            "    En validar: 0 correcto, 1 fallos, 2 falta el DOCX."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_det = sub.add_parser("detectar", help="analizar una captura o PDU hexadecimal")
-    p_det.add_argument("--file", "-f", help="Ruta al archivo .pcap, .pcapng o .txt con PDUs Hex")
+    p_det = sub.add_parser(
+        "detectar",
+        help="analizar una carpeta de capturas, un archivo o una PDU hexadecimal",
+        description="Analiza capturas PCAP/PCAPNG, un archivo de PDUs o una PDU hexadecimal y muestra las anomalías detectadas.",
+        epilog=(
+            "Ejemplos:\n"
+            "  python scripts/sms_anomaly_detector.py detectar\n"
+            "  python scripts/sms_anomaly_detector.py detectar --dir capturas --json\n"
+            "  python scripts/sms_anomaly_detector.py detectar --pdu \"0041...\" --smsc auto\n\n"
+            "Códigos de salida: 0 sin anomalías, 2 con anomalías, 1 error."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    src_det = p_det.add_mutually_exclusive_group()
+    src_det.add_argument("--dir", "-d", "--carpeta", dest="directory",
+                         help="Carpeta con archivos .pcap/.pcapng (por defecto capturas/)")
+    src_det.add_argument("--file", "-f", dest="file",
+                         help="[Obsoleto] Un único archivo .pcap, .pcapng o .txt con PDUs Hex")
     p_det.add_argument("--pdu", "-p", help="Cadena PDU hexadecimal individual")
     p_det.add_argument("--smsc", choices=["auto", "yes", "no"], default="auto",
-                       help="Modo de prefijo SMSC (auto, yes, no)")
+                       help="Modo de prefijo SMSC: auto (por defecto), yes o no")
+    common.add_output_format_args(p_det)
     p_det.set_defaults(handler=_cli_detectar)
 
-    p_ext = sub.add_parser("extraer", help="extraer payloads ocultos de una captura o PDU")
-    default_pcap = Path(__file__).resolve().parents[1] / "capturas" / "captura_anomalias_sms.pcap"
-    p_ext.add_argument("--file", "-f", default=str(default_pcap),
-                       help="Ruta al archivo PCAP/PCAPNG")
+    p_ext = sub.add_parser(
+        "extraer",
+        help="extraer payloads ocultos de una carpeta de capturas, un archivo o una PDU",
+        description="Extrae payloads ocultos V1/V2/V4 y bytes sobrantes C2/C4 de capturas, un archivo o una PDU.",
+        epilog=(
+            "Ejemplos:\n"
+            "  python scripts/sms_anomaly_detector.py extraer\n"
+            "  python scripts/sms_anomaly_detector.py extraer --dir capturas --json\n"
+            "  python scripts/sms_anomaly_detector.py extraer --pdu \"0041...\" --smsc auto\n\n"
+            "Códigos de salida: 0 sin hallazgos, 2 con hallazgos, 1 error."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    src_ext = p_ext.add_mutually_exclusive_group()
+    src_ext.add_argument("--dir", "-d", "--carpeta", dest="directory",
+                         help="Carpeta con archivos .pcap/.pcapng (por defecto capturas/)")
+    src_ext.add_argument("--file", "-f", dest="file",
+                         help="[Obsoleto] Un único archivo PCAP/PCAPNG o .txt con PDUs Hex")
     p_ext.add_argument("--pdu", "-p", help="PDU hexadecimal individual (opcional)")
     p_ext.add_argument("--smsc", choices=["auto", "yes", "no"], default="auto",
-                       help="Modo de prefijo SMSC para --pdu (auto, yes, no)")
+                       help="Modo de prefijo SMSC para --pdu: auto (por defecto), yes o no")
+    common.add_output_format_args(p_ext)
     p_ext.set_defaults(handler=_cli_extraer)
 
-    p_val = sub.add_parser("validar", help="validar las PDUs del DOCX técnico")
+    p_val = sub.add_parser(
+        "validar",
+        help="validar las PDUs del DOCX técnico",
+        description="Valida las 29 PDUs del Anexo A, las codificaciones de «mensaje de prueba» y la marca TP-SCTS del DOCX técnico.",
+        epilog=(
+            f"DOCX por defecto: {DEFAULT_DOCX.relative_to(ROOT).as_posix() if DEFAULT_DOCX.is_relative_to(ROOT) else DEFAULT_DOCX}\n\n"
+            "Códigos de salida: 0 correcto, 1 fallos de validación, 2 falta el DOCX."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p_val.add_argument("--docx", type=Path, default=DEFAULT_DOCX,
-                       help="Ruta al documento técnico .docx")
+                       help="Ruta al documento técnico .docx (por defecto el de docs/)")
+    common.add_output_format_args(p_val)
     p_val.set_defaults(handler=_cli_validar)
 
-    p_test = sub.add_parser("autotest", help="ejecutar las pruebas internas del detector")
+    p_test = sub.add_parser(
+        "autotest",
+        help="ejecutar las pruebas internas del detector",
+        description="Ejecuta las pruebas internas de todas las reglas (V1, V2, V4, A1, A2, A3, A7, A8, C2 y C4). La salida es siempre texto.",
+        epilog="Códigos de salida: 0 todas las pruebas OK, 1 alguna prueba falló.",
+    )
     p_test.set_defaults(handler=_cli_autotest)
 
     args = parser.parse_args(argv)
