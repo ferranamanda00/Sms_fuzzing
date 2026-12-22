@@ -39,12 +39,13 @@ Sms_fuzzing/
   - **Anomalías de longitud**: C2 UDL declara menos bytes de los existentes (los bytes sobrantes se muestran como posible payload oculto) y C4 STATUS-REPORT con UDL inconsistente o datos sobrantes.
   - No incluye los vectores descartados V3, V5, V6, A4–A6, A9–A10, B1–B6, C1 ni C3.
   - `detectar`: analiza por defecto la carpeta `capturas/` (todos los `.pcap`/`.pcapng` ordenados por nombre, con detector independiente por archivo) o una carpeta indicada con `--dir`/`--carpeta`; conserva `--file` como alias obsoleto para un único archivo y `--pdu` para una PDU hexadecimal. Soporta PCAP/PCAPNG (clásico microsegundos/nanosegundos LE/BE, PCAPNG IDB/EPB/SPB), enlaces Ethernet/VLAN, Linux SLL/SLL2 y raw IP, GSMTAP solo en UDP/4729, SMPP `submit_sm`/`deliver_sm` (`short_message` y `message_payload`), autodetección de prefijo SMSC y parsing de TP-PID, DCS, UDH/UDHL/IEDL, CSMS y UDL.
+  - **Rendimiento y capturas grandes**: lectura incremental paquete a paquete (PCAP/PCAPNG y volcados hex, sin cargar el archivo completo en memoria); solo se analiza tráfico GSMTAP (UDP/4729) y SMPP (TCP/2775/3550), descartando el resto sin intentar interpretarlo como PDU; en carpetas con varios archivos se analizan en paralelo con `--jobs N` (por defecto **4**; `--jobs 1` fuerza el modo secuencial) manteniendo el orden de salida. En modo texto los registros se liberan tras imprimirse y solo se conservan totales.
   - `extraer`: extrae payloads ocultos de V1, V2, V4/iMelody y bytes sobrantes de C2/C4 desde la carpeta `capturas/`, otra carpeta, un archivo o una PDU, con soporte de UCS-2, STATUS-REPORT y correlación V2. El `TEXTO VISIBLE` se corta en `END:IMELODY` cuando hay padding oculto, que se muestra aparte en `PAYLOAD HEX` y `PAYLOAD ASCII`. Todos los hallazgos usan el mismo bloque (`PACKET / PDU`, `VECTOR CANAL`, `UBICACIÓN`, `PAYLOAD HEX`, `PAYLOAD ASCII`, `TEXTO VISIBLE`); en JSON, `location` indica `IEI 0x0C (UDH)`, `Carga útil post-UDH`, `UDH Reference Number`, `Bytes sobrantes tras TP-UD`, `Bytes sobrantes tras STATUS-REPORT` o `TP-PID (cabecera TPDU)`.
   - `validar`: comprueba las 29 PDUs del Anexo A, las codificaciones de «mensaje de prueba» y la marca TP-SCTS del DOCX técnico.
   - `autotest`: ejecuta las pruebas internas de todas las reglas.
   - Solo se listan los paquetes y archivos con hallazgos; los paquetes sin anomalías no aparecen en la salida (los totales analizados siguen en el resumen), para que el resultado siga siendo corto con muchas capturas.
   - Salida JSON con `--json` (solo JSON válido por stdout) o texto con `--no-json`; sin flags y en terminal interactiva muestra un menú con flechas (`JSON` preseleccionado, `Enter` confirma). En pipes/tests no pregunta y usa texto. `detectar`, `extraer` y `validar` aceptan `--json`/`--no-json`. Códigos de salida: `0` sin anomalías, `2` con anomalías, `1` error.
-- **`tests/test_anomaly_detector.py`** — Suite de regresión única (70 tests) que cubre las 29 PDUs, ambas capturas, PCAP/PCAPNG, GSMTAP, SMPP, DCS/UDH, todas las reglas V1/V2/V4/A1/A2/A3/A7/A8/C2/C4, CLI por carpeta/archivo/PDU, salida JSON, menú con flechas, extracción y comprobaciones de que los vectores descartados no aparecen.
+- **`tests/test_anomaly_detector.py`** — Suite de regresión única (75 tests) que cubre las 29 PDUs, ambas capturas, PCAP/PCAPNG, GSMTAP, SMPP, DCS/UDH, todas las reglas V1/V2/V4/A1/A2/A3/A7/A8/C2/C4, lectura incremental, filtrado de tráfico no SMS, CLI por carpeta/archivo/PDU, `--jobs`, salida JSON, menú con flechas, extracción y comprobaciones de que los vectores descartados no aparecen.
 - **`skills/`** — Skill `3gpp-message-implementation` para implementar mensajes/procedimientos 3GPP en una pila SS7/SIGTRAN, junto con su plantilla de plan. Las rutas `documentation/`, `tools/` y `src/` que menciona pertenecen al proyecto original del que se copió; en este repositorio se conserva como referencia metodológica.
 - **`references/` (retirada del árbol)** — Las fuentes primarias (7 PDF) se eliminaron del árbol de trabajo en `5878da0`. Siguen recuperables del historial de Git, por ejemplo:
   ```powershell
@@ -70,6 +71,10 @@ python scripts/sms_anomaly_detector.py detectar
 
 # Analizar otra carpeta de capturas
 python scripts/sms_anomaly_detector.py detectar --dir capturas
+
+# Análisis paralelo por archivos (4 jobs por defecto; --jobs 1 = secuencial)
+python scripts/sms_anomaly_detector.py detectar --dir capturas --jobs 4
+python scripts/sms_anomaly_detector.py extraer --dir capturas --jobs 4
 
 # Forzar salida JSON (solo JSON válido por stdout)
 python scripts/sms_anomaly_detector.py detectar --dir capturas --json

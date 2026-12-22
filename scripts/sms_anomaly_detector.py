@@ -17,13 +17,15 @@ from __future__ import annotations
 
 import argparse
 import html
+import os
 import re
 import struct
 import sys
 import zipfile
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import sms_cli_common as common
 
@@ -330,46 +332,93 @@ def is_valid_gsmtap_header(udp_data: bytes, src_port: int, dst_port: int) -> boo
     )
 
 
-def parse_pcap_stream(filepath: str) -> List[Tuple[str, Any]]:
-    """Extrae PDUs y mensajes SMPP de un PCAP/PCAPNG o volcado hexadecimal."""
-    packets: List[Tuple[str, Any]] = []
+def _read_exact(fh, size: int) -> Optional[bytes]:
+    """Lee exactamente size bytes o devuelve None si el archivo termina antes."""
+    if size < 0:
+        return None
+    if size == 0:
+        return b""
+    data = fh.read(size)
+    return data if len(data) == size else None
+
+
+def iter_pcap_stream(filepath: str) -> Iterator[Tuple[str, Any]]:
+    """Genera PDUs y mensajes SMPP de un PCAP/PCAPNG o volcado hexadecimal.
+
+    La lectura es incremental: no carga el archivo completo en memoria y solo
+    emite los mensajes SMS/GSMTAP/SMPP encontrados, paquete a paquete.
+    """
     with open(filepath, 'rb') as f:
-        data = f.read()
-    if len(data) < 24:
-        return packets
-    magic = data[0:4]
+        file_size = os.fstat(f.fileno()).st_size
+        magic = f.read(4)
+        if len(magic) < 4:
+            return
 
-    classic_magics = {
-        b'\xd4\xc3\xb2\xa1': '<',
-        b'\xa1\xb2\xc3\xd4': '>',
-        b'\x4d\x3c\xb2\xa1': '<',  # nanosegundos, little-endian
-        b'\xa1\xb2\x3c\x4d': '>',  # nanosegundos, big-endian
-    }
-    if magic in classic_magics:
-        endian = classic_magics[magic]
-        network_type = struct.unpack(endian + 'I', data[20:24])[0]
-        offset = 24
-        pkt_cnt = 0
-        while offset + 16 <= len(data):
-            _ts_sec, _ts_frac, incl_len, _orig_len = struct.unpack(
-                endian + 'IIII', data[offset:offset + 16])
-            offset += 16
-            if incl_len <= 0 or offset + incl_len > len(data):
-                break
-            pkt_payload = data[offset:offset + incl_len]
-            offset += incl_len
-            pkt_cnt += 1
-            packets.extend(extract_sms_from_raw_packet(pkt_cnt, network_type, pkt_payload))
+        classic_magics = {
+            b'\xd4\xc3\xb2\xa1': '<',
+            b'\xa1\xb2\xc3\xd4': '>',
+            b'\x4d\x3c\xb2\xa1': '<',  # nanosegundos, little-endian
+            b'\xa1\xb2\x3c\x4d': '>',  # nanosegundos, big-endian
+        }
+        if magic in classic_magics:
+            rest = _read_exact(f, 20)
+            if rest is None:
+                return
+            endian = classic_magics[magic]
+            network_type = struct.unpack(endian + 'I', rest[16:20])[0]
+            offset = 24
+            pkt_cnt = 0
+            while offset + 16 <= file_size:
+                header = _read_exact(f, 16)
+                if header is None:
+                    break
+                offset += 16
+                _ts_sec, _ts_frac, incl_len, _orig_len = struct.unpack(
+                    endian + 'IIII', header)
+                if incl_len <= 0 or incl_len > file_size - offset:
+                    break
+                pkt_payload = _read_exact(f, incl_len)
+                if pkt_payload is None:
+                    break
+                offset += incl_len
+                pkt_cnt += 1
+                yield from extract_sms_from_raw_packet(pkt_cnt, network_type, pkt_payload)
+            return
 
-    elif magic == b'\x0a\x0d\x0d\x0a':  # PCAPNG
-        offset = 0
+        if magic != b'\x0a\x0d\x0d\x0a':  # Volcado textual de PDUs hexadecimales
+            f.seek(0)
+            match_index = 0
+            for raw_line in f:
+                hex_text = raw_line.decode('ascii', errors='ignore')
+                for match in re.findall(r'([0-9A-Fa-f]{20,})', hex_text):
+                    match_index += 1
+                    try:
+                        yield (f"Hex Stream #{match_index}", bytes.fromhex(match))
+                    except Exception:
+                        pass
+            return
+
+        # PCAPNG: leer bloque a bloque sin cargar el archivo completo.
         pkt_cnt = 0
         endian = '<'
         link_types: List[int] = []
-        while offset + 12 <= len(data):
-            block_type_raw = data[offset:offset + 4]
+        offset = 4  # ya se leyó el tipo del primer bloque
+        block_type_raw = magic
+        first_block = True
+        while True:
+            if not first_block:
+                block_type_raw = f.read(4)
+                if len(block_type_raw) < 4:
+                    break
+                offset += 4
+            first_block = False
+
             if block_type_raw == b'\x0a\x0d\x0d\x0a':  # Section Header Block
-                bom = data[offset + 8:offset + 12]
+                head = _read_exact(f, 8)
+                if head is None:
+                    break
+                offset += 8
+                bom = head[4:8]
                 if bom == b'\x1a\x2b\x3c\x4d':
                     endian = '>'
                 elif bom == b'\x4d\x3c\x2b\x1a':
@@ -377,15 +426,29 @@ def parse_pcap_stream(filepath: str) -> List[Tuple[str, Any]]:
                 else:
                     break
                 block_type = 0x0A0D0D0A
-                block_len = struct.unpack(endian + 'I', data[offset + 4:offset + 8])[0]
+                block_len = struct.unpack(endian + 'I', head[0:4])[0]
+                if block_len < 12 or block_len - 12 > file_size - offset:
+                    break
+                rest = _read_exact(f, block_len - 12)
+                if rest is None:
+                    break
+                offset += block_len - 12
                 link_types = []
-            else:
-                block_type, block_len = struct.unpack(
-                    endian + 'II', data[offset:offset + 8])
-            if block_len < 12 or block_len > len(data) - offset:
+                continue
+
+            length_raw = _read_exact(f, 4)
+            if length_raw is None:
                 break
-            block_body = data[offset + 8:offset + block_len - 4]
-            body = block_body
+            offset += 4
+            block_type, block_len = struct.unpack(
+                endian + 'II', block_type_raw + length_raw)
+            if block_len < 12 or block_len - 8 > file_size - offset:
+                break
+            rest = _read_exact(f, block_len - 8)
+            if rest is None:
+                break
+            offset += block_len - 8
+            body = rest[:-4]
 
             if block_type == 0x00000001:  # Interface Description Block
                 if len(body) >= 8:
@@ -399,14 +462,14 @@ def parse_pcap_stream(filepath: str) -> List[Tuple[str, Any]]:
                         pkt_data = body[20:20 + cap_len]
                         link = link_types[interface_id] if interface_id < len(link_types) else 1
                         pkt_cnt += 1
-                        packets.extend(extract_sms_from_raw_packet(pkt_cnt, link, pkt_data))
+                        yield from extract_sms_from_raw_packet(pkt_cnt, link, pkt_data)
             elif block_type == 0x00000003:  # Simple Packet Block
                 if len(body) >= 4:
                     orig_len = struct.unpack(endian + 'I', body[0:4])[0]
                     pkt_data = body[4:4 + orig_len] if orig_len <= len(body) - 4 else body[4:]
                     link = link_types[0] if link_types else 1
                     pkt_cnt += 1
-                    packets.extend(extract_sms_from_raw_packet(pkt_cnt, link, pkt_data))
+                    yield from extract_sms_from_raw_packet(pkt_cnt, link, pkt_data)
             elif block_type == 0x00000002:  # Obsolete Packet Block
                 if len(body) >= 20:
                     interface_id = struct.unpack(endian + 'H', body[0:2])[0]
@@ -415,19 +478,12 @@ def parse_pcap_stream(filepath: str) -> List[Tuple[str, Any]]:
                         pkt_data = body[20:20 + cap_len]
                         link = link_types[interface_id] if interface_id < len(link_types) else 1
                         pkt_cnt += 1
-                        packets.extend(extract_sms_from_raw_packet(pkt_cnt, link, pkt_data))
+                        yield from extract_sms_from_raw_packet(pkt_cnt, link, pkt_data)
 
-            offset += block_len
 
-    else:
-        hex_text = data.decode('ascii', errors='ignore')
-        matches = re.findall(r'([0-9A-Fa-f]{20,})', hex_text)
-        for i, m in enumerate(matches, 1):
-            try:
-                packets.append((f"Hex Stream #{i}", bytes.fromhex(m)))
-            except Exception:
-                pass
-    return packets
+def parse_pcap_stream(filepath: str) -> List[Tuple[str, Any]]:
+    """Compatibilidad: devuelve en una lista los elementos de iter_pcap_stream."""
+    return list(iter_pcap_stream(filepath))
 
 
 def extract_sms_from_raw_packet(pkt_num: int, link_type: int,
@@ -559,8 +615,6 @@ def extract_sms_from_raw_packet(pkt_num: int, link_type: int,
                             results.append((f"Paquete #{pkt_num} [SMPP TCP/{dst_port}]", smpp_parsed))
                         pos += cmd_len
 
-    if not results and len(l4_payload) >= 5:
-        results.append((f"Paquete #{pkt_num} [Raw Payload]", l4_payload))
     return results
 
 
@@ -1100,9 +1154,8 @@ class SMSAnomalyDetector:
         return self.analyze_pdu_bytes(raw, packet_id)
 
     def analyze_file(self, path: str) -> List[Tuple[str, Dict[str, Any]]]:
-        items = parse_pcap_stream(str(path))
         results: List[Tuple[str, Dict[str, Any]]] = []
-        for name, item in items:
+        for name, item in iter_pcap_stream(str(path)):
             if isinstance(item, dict):
                 res = self.analyze_smpp_message(item, name)
             else:
@@ -1617,6 +1670,116 @@ def _resolve_capture_paths(args: argparse.Namespace) -> Tuple[Optional[List[Path
     return paths, directory, None, None
 
 
+def _analyze_detectar_capture(path_str: str, smsc_mode: str,
+                              check_format: bool) -> Dict[str, Any]:
+    path = Path(path_str)
+    if check_format:
+        fmt_error = common.capture_format_error(path)
+        if fmt_error:
+            return {"status": "error", "file": str(path), "error": fmt_error}
+    file_record: Dict[str, Any] = {
+        "path": str(path),
+        "pdus_analyzed": 0,
+        "anomalies": [],
+        "errors": [],
+        "summary": {},
+    }
+    file_detector = SMSAnomalyDetector(smsc_mode=smsc_mode)
+    try:
+        for p_id, item in iter_pcap_stream(str(path)):
+            if isinstance(item, dict):
+                res = file_detector.analyze_smpp_message(item, p_id)
+            else:
+                res = file_detector.analyze_pdu_bytes(item, p_id)
+            if "error" in res:
+                file_record["errors"].append({"packet": p_id, "error": res["error"]})
+                continue
+            file_record["pdus_analyzed"] += 1
+            file_record["anomalies"].extend(_anomaly_entries_from_result(p_id, res))
+        corr = file_detector.finalize_correlation()
+        if corr:
+            file_record["anomalies"].extend(_correlation_entries(corr))
+        file_record["summary"] = _entries_summary(file_record["anomalies"])
+    except Exception as exc:
+        return {"status": "error", "file": str(path), "error": str(exc)}
+    return {"status": "ok", "record": file_record}
+
+
+def _detectar_worker(task: Tuple[str, str, bool]) -> Dict[str, Any]:
+    path_str, smsc_mode, check_format = task
+    return _analyze_detectar_capture(path_str, smsc_mode, check_format)
+
+
+def _iter_detectar_results(paths: List[Path], smsc_mode: str,
+                           is_folder_scan: bool,
+                           jobs: int) -> Iterator[Tuple[Path, Dict[str, Any]]]:
+    if is_folder_scan and len(paths) > 1 and jobs > 1:
+        workers = min(jobs, len(paths), os.cpu_count() or 1)
+        tasks = [(str(p), smsc_mode, True) for p in paths]
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            for path, result in zip(paths, executor.map(_detectar_worker, tasks)):
+                yield path, result
+    else:
+        for path in paths:
+            yield path, _analyze_detectar_capture(str(path), smsc_mode, is_folder_scan)
+
+
+def _analyze_extraer_capture(path_str: str, smsc_mode: str,
+                             check_format: bool) -> Dict[str, Any]:
+    path = Path(path_str)
+    if check_format:
+        fmt_error = common.capture_format_error(path)
+        if fmt_error:
+            return {"status": "error", "file": str(path), "error": fmt_error}
+    extractor = CovertPayloadExtractor(smsc_mode=smsc_mode)
+    items: List[Dict[str, Any]] = []
+    parse_errors: List[Dict[str, str]] = []
+    analyzed_count = 0
+    try:
+        for p_name, item in iter_pcap_stream(str(path)):
+            if isinstance(item, dict):
+                res = extractor.detector.analyze_smpp_message(item, p_name)
+            else:
+                res = extractor.detector.analyze_pdu_bytes(item, p_name)
+            info = extractor.build_info(res, p_name)
+            if "error" in info:
+                parse_errors.append({"packet": p_name, "error": info["error"]})
+                continue
+            analyzed_count += 1
+            if _has_extraction_finding(info):
+                items.append(info)
+        corr = extractor.detector.finalize_correlation()
+    except Exception as exc:
+        return {"status": "error", "file": str(path), "error": str(exc)}
+    file_record = {
+        "path": str(path),
+        "pdus_analyzed": analyzed_count,
+        "items": items,
+        "correlation": corr,
+        "errors": parse_errors,
+    }
+    return {"status": "ok", "record": file_record}
+
+
+def _extraer_worker(task: Tuple[str, str, bool]) -> Dict[str, Any]:
+    path_str, smsc_mode, check_format = task
+    return _analyze_extraer_capture(path_str, smsc_mode, check_format)
+
+
+def _iter_extraer_results(paths: List[Path], smsc_mode: str,
+                          is_folder_scan: bool,
+                          jobs: int) -> Iterator[Tuple[Path, Dict[str, Any]]]:
+    if is_folder_scan and len(paths) > 1 and jobs > 1:
+        workers = min(jobs, len(paths), os.cpu_count() or 1)
+        tasks = [(str(p), smsc_mode, True) for p in paths]
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            for path, result in zip(paths, executor.map(_extraer_worker, tasks)):
+                yield path, result
+    else:
+        for path in paths:
+            yield path, _analyze_extraer_capture(str(path), smsc_mode, is_folder_scan)
+
+
 def _cli_detectar(args: argparse.Namespace) -> int:
     out_mode = common.determine_output_mode(args)
     pal = common.Palette(out_mode == common.OUTPUT_TEXT and common.colors_enabled())
@@ -1699,53 +1862,29 @@ def _cli_detectar(args: argparse.Namespace) -> int:
     global_errors: List[Dict[str, str]] = []
     files_analyzed = 0
     total_pdus_analyzed = 0
+    files_with_findings = 0
+    total_anomalies = 0
+    shown_files = 0
 
-    for path in paths:
-        if is_folder_scan:
-            fmt_error = common.capture_format_error(path)
-            if fmt_error:
-                global_errors.append({"file": str(path), "error": fmt_error})
-                if out_mode == common.OUTPUT_TEXT:
-                    print(f"{pal.red('[!]')} {path}: {fmt_error}", file=sys.stderr)
-                continue
-        file_record: Dict[str, Any] = {
-            "path": str(path),
-            "pdus_analyzed": 0,
-            "anomalies": [],
-            "errors": [],
-            "summary": {},
-        }
-        file_detector = SMSAnomalyDetector(smsc_mode=args.smsc)
-        try:
-            items = parse_pcap_stream(str(path))
-        except Exception as exc:
-            global_errors.append({"file": str(path), "error": str(exc)})
+    for path, result in _iter_detectar_results(
+            paths, args.smsc, is_folder_scan, getattr(args, "jobs", 1)):
+        if result.get("status") == "error":
+            global_errors.append({"file": result["file"], "error": result["error"]})
             if out_mode == common.OUTPUT_TEXT:
-                print(f"{pal.red('[!]')} {path}: {exc}", file=sys.stderr)
+                print(f"{pal.red('[!]')} {path}: {result['error']}", file=sys.stderr)
             continue
-
-        for p_id, item in items:
-            if isinstance(item, dict):
-                res = file_detector.analyze_smpp_message(item, p_id)
-            else:
-                res = file_detector.analyze_pdu_bytes(item, p_id)
-            if "error" in res:
-                file_record["errors"].append({"packet": p_id, "error": res["error"]})
-                continue
-            file_record["pdus_analyzed"] += 1
-            file_record["anomalies"].extend(_anomaly_entries_from_result(p_id, res))
-
-        corr = file_detector.finalize_correlation()
-        if corr:
-            file_record["anomalies"].extend(_correlation_entries(corr))
-        file_record["summary"] = _entries_summary(file_record["anomalies"])
+        file_record = result["record"]
         files_analyzed += 1
         total_pdus_analyzed += file_record["pdus_analyzed"]
+        if file_record["anomalies"]:
+            files_with_findings += 1
+            total_anomalies += len(file_record["anomalies"])
 
         has_content = bool(file_record["anomalies"] or file_record["errors"])
-        if has_content:
+        if out_mode == common.OUTPUT_JSON and has_content:
             file_records.append(file_record)
         if out_mode == common.OUTPUT_TEXT and has_content:
+            shown_files += 1
             summary = file_record["summary"]
             print(f"{pal.cyan(path.name)} {pal.dim('—')} {file_record['pdus_analyzed']} PDUs, {summary['total']} anomalías")
             for parse_err in file_record["errors"]:
@@ -1760,16 +1899,14 @@ def _cli_detectar(args: argparse.Namespace) -> int:
                 print(f"  {pal.green('✓')} Sin anomalías")
             print()
 
-    if out_mode == common.OUTPUT_TEXT and not file_records:
+    if out_mode == common.OUTPUT_TEXT and shown_files == 0:
         print(pal.green("✓ Sin anomalías"))
 
-    total_entries = [a for fr in file_records for a in fr["anomalies"]]
-    total_summary = _entries_summary(total_entries)
     summary_payload = {
         "files": files_analyzed,
-        "files_with_findings": sum(1 for fr in file_records if fr["anomalies"]),
+        "files_with_findings": files_with_findings,
         "pdus_analyzed": total_pdus_analyzed,
-        "anomalies_total": total_summary["total"],
+        "anomalies_total": total_anomalies,
     }
 
     if out_mode == common.OUTPUT_JSON:
@@ -1877,55 +2014,35 @@ def _cli_extraer(args: argparse.Namespace) -> int:
     global_errors: List[Dict[str, str]] = []
     files_analyzed = 0
     total_pdus_analyzed = 0
+    files_with_findings = 0
+    total_items = 0
+    total_corr = 0
+    shown_files = 0
 
-    for path in paths:
-        if is_folder_scan:
-            fmt_error = common.capture_format_error(path)
-            if fmt_error:
-                global_errors.append({"file": str(path), "error": fmt_error})
-                if out_mode == common.OUTPUT_TEXT:
-                    print(f"{pal.red('[!]')} {path}: {fmt_error}", file=sys.stderr)
-                continue
-        extractor = CovertPayloadExtractor(smsc_mode=args.smsc)
-        try:
-            pkts = parse_pcap_stream(str(path))
-        except Exception as exc:
-            global_errors.append({"file": str(path), "error": str(exc)})
+    for path, result in _iter_extraer_results(
+            paths, args.smsc, is_folder_scan, getattr(args, "jobs", 1)):
+        if result.get("status") == "error":
+            global_errors.append({"file": result["file"], "error": result["error"]})
             if out_mode == common.OUTPUT_TEXT:
-                print(f"{pal.red('[!]')} {path}: {exc}", file=sys.stderr)
+                print(f"{pal.red('[!]')} {path}: {result['error']}", file=sys.stderr)
             continue
-
-        items: List[Dict[str, Any]] = []
-        parse_errors: List[Dict[str, str]] = []
-        analyzed_count = 0
-        for p_name, item in pkts:
-            if isinstance(item, dict):
-                res = extractor.detector.analyze_smpp_message(item, p_name)
-            else:
-                res = extractor.detector.analyze_pdu_bytes(item, p_name)
-            info = extractor.build_info(res, p_name)
-            if "error" in info:
-                parse_errors.append({"packet": p_name, "error": info["error"]})
-                continue
-            analyzed_count += 1
-            if _has_extraction_finding(info):
-                items.append(info)
-
-        corr = extractor.detector.finalize_correlation()
-        file_record = {
-            "path": str(path),
-            "pdus_analyzed": analyzed_count,
-            "items": items,
-            "correlation": corr,
-            "errors": parse_errors,
-        }
+        file_record = result["record"]
+        items = file_record["items"]
+        corr = file_record["correlation"]
+        parse_errors = file_record["errors"]
+        analyzed_count = file_record["pdus_analyzed"]
         files_analyzed += 1
         total_pdus_analyzed += analyzed_count
+        total_items += len(items)
+        total_corr += len(corr)
+        if items or corr:
+            files_with_findings += 1
         has_content = bool(items or corr or parse_errors)
-        if has_content:
+        if out_mode == common.OUTPUT_JSON and has_content:
             file_records.append(file_record)
 
         if out_mode == common.OUTPUT_TEXT and has_content:
+            shown_files += 1
             print(f"{pal.cyan(path.name)} {pal.dim('—')} {analyzed_count} PDUs, {len(items)} items con hallazgos")
             for parse_err in parse_errors:
                 print(f"  {pal.dim('[-]')} {parse_err['packet']}: Error - {parse_err['error']}")
@@ -1933,14 +2050,12 @@ def _cli_extraer(args: argparse.Namespace) -> int:
                 _print_extracted_item(info, pal)
             _print_correlation_stext(corr, pal)
 
-    if out_mode == common.OUTPUT_TEXT and not file_records:
+    if out_mode == common.OUTPUT_TEXT and shown_files == 0:
         print(pal.green("Sin hallazgos que extraer."))
 
-    total_items = sum(len(fr["items"]) for fr in file_records)
-    total_corr = sum(len(fr["correlation"]) for fr in file_records)
     summary_payload = {
         "files": files_analyzed,
-        "files_with_findings": sum(1 for fr in file_records if fr["items"] or fr["correlation"]),
+        "files_with_findings": files_with_findings,
         "pdus_analyzed": total_pdus_analyzed,
         "items": total_items,
         "correlated_anomalies": total_corr,
@@ -2054,6 +2169,16 @@ def _cli_autotest(_args: argparse.Namespace) -> int:
     return 0 if run_self_tests() else 1
 
 
+def _positive_jobs(value: str) -> int:
+    try:
+        jobs = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("debe ser un entero positivo") from exc
+    if jobs < 1:
+        raise argparse.ArgumentTypeError("debe ser mayor o igual que 1")
+    return jobs
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sms_anomaly_detector.py",
@@ -2072,6 +2197,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "  - Si no se pasa --json ni --no-json y la terminal es interactiva, se\n"
             "    muestra un menú con flechas (JSON preseleccionado, Enter confirma).\n"
             "    En pipes/tests no se pregunta y se usa texto.\n"
+            "  - En carpetas con varios archivos se analizan en paralelo (--jobs 4 por\n"
+            "    defecto; --jobs 1 fuerza el modo secuencial).\n"
             "  - Códigos de salida: 0 sin anomalías, 2 con anomalías, 1 error.\n"
             "    En validar: 0 correcto, 1 fallos, 2 falta el DOCX."
         ),
@@ -2087,6 +2214,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "Ejemplos:\n"
             "  python scripts/sms_anomaly_detector.py detectar\n"
             "  python scripts/sms_anomaly_detector.py detectar --dir capturas --json\n"
+            "  python scripts/sms_anomaly_detector.py detectar --dir capturas --jobs 4\n"
             "  python scripts/sms_anomaly_detector.py detectar --pdu \"0041...\" --smsc auto\n\n"
             "Códigos de salida: 0 sin anomalías, 2 con anomalías, 1 error."
         ),
@@ -2100,6 +2228,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_det.add_argument("--pdu", "-p", help="Cadena PDU hexadecimal individual")
     p_det.add_argument("--smsc", choices=["auto", "yes", "no"], default="auto",
                        help="Modo de prefijo SMSC: auto (por defecto), yes o no")
+    p_det.add_argument("--jobs", "-j", type=_positive_jobs, default=4, metavar="N",
+                       help="Archivos a analizar en paralelo (por defecto 4; 1 = secuencial)")
     common.add_output_format_args(p_det)
     p_det.set_defaults(handler=_cli_detectar)
 
@@ -2111,6 +2241,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "Ejemplos:\n"
             "  python scripts/sms_anomaly_detector.py extraer\n"
             "  python scripts/sms_anomaly_detector.py extraer --dir capturas --json\n"
+            "  python scripts/sms_anomaly_detector.py extraer --dir capturas --jobs 4\n"
             "  python scripts/sms_anomaly_detector.py extraer --pdu \"0041...\" --smsc auto\n\n"
             "Códigos de salida: 0 sin hallazgos, 2 con hallazgos, 1 error."
         ),
@@ -2124,6 +2255,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ext.add_argument("--pdu", "-p", help="PDU hexadecimal individual (opcional)")
     p_ext.add_argument("--smsc", choices=["auto", "yes", "no"], default="auto",
                        help="Modo de prefijo SMSC para --pdu: auto (por defecto), yes o no")
+    p_ext.add_argument("--jobs", "-j", type=_positive_jobs, default=4, metavar="N",
+                       help="Archivos a analizar en paralelo (por defecto 4; 1 = secuencial)")
     common.add_output_format_args(p_ext)
     p_ext.set_defaults(handler=_cli_extraer)
 

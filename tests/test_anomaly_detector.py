@@ -293,9 +293,38 @@ class TestDetectorFixes(unittest.TestCase):
             p.write_bytes(build_classic_pcap([raw_udp]))
             items = sms.parse_pcap_stream(str(p))
             self.assertFalse(any("GSMTAP" in name for name, _ in items))
+            # El tráfico que no es GSMTAP/SMPP se descarta por completo
+            self.assertEqual(items, [])
+
+    def test_non_sms_traffic_is_skipped(self):
+        noise_udp = eth_ipv4_udp(b"x" * 40, dst_port=53)
+        noise_tcp = eth_ipv4_tcp(b"GET / HTTP/1.1\r\n\r\n", dst_port=80)
+        sms_pkt = first_classic_packet()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "mixed.pcap"
+            p.write_bytes(build_classic_pcap([noise_udp, noise_tcp, sms_pkt]))
+            items = sms.parse_pcap_stream(str(p))
+        self.assertEqual(len(items), 1)
+        self.assertIn("GSMTAP", items[0][0])
+        self.assertTrue(bytes(items[0][1]).startswith(bytes.fromhex("0041000b")))
 
 
 class TestPCAPParsers(unittest.TestCase):
+    def test_iter_pcap_stream_es_incremental_y_compatible(self):
+        stream = sms.iter_pcap_stream(str(CAPTURE))
+        self.assertTrue(hasattr(stream, "__next__"))
+        items = list(stream)
+        self.assertEqual(len(items), 5)
+        self.assertEqual(items, sms.parse_pcap_stream(str(CAPTURE)))
+        # También funciona con PCAPNG
+        pkt = first_classic_packet()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "stream.pcapng"
+            p.write_bytes(build_pcapng(1, pkt, ">"))
+            items_ng = list(sms.iter_pcap_stream(str(p)))
+        self.assertEqual(len(items_ng), 1)
+        self.assertIn("GSMTAP", items_ng[0][0])
+
     def test_capture_classic_and_nanoseconds(self):
         items = sms.parse_pcap_stream(str(CAPTURE))
         self.assertEqual(len(items), 5)
@@ -968,6 +997,44 @@ class TestCaptureAndCLI(unittest.TestCase):
         self.assertEqual(data["pdu"], pdu)
         self.assertTrue(any(a["vector"].startswith("A1") for a in data["anomalies"]))
         self.assertEqual(data["summary"]["total"], 1)
+
+    def test_cli_jobs_paralelo_y_secuencial_equivalentes(self):
+        proc_seq = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "1", "--json")
+        proc_par = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "4", "--json")
+        self.assertEqual(proc_seq.returncode, 2, proc_seq.stdout + proc_seq.stderr)
+        self.assertEqual(proc_par.returncode, 2, proc_par.stdout + proc_par.stderr)
+        self.assertEqual(json.loads(proc_seq.stdout), json.loads(proc_par.stdout))
+        text_seq = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "1")
+        text_par = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "4")
+        self.assertEqual(text_seq.returncode, text_par.returncode)
+        self.assertEqual(text_seq.stdout, text_par.stdout)
+
+    def test_cli_extraer_jobs_y_ayuda(self):
+        proc = self._run("extraer", "--dir", str(ROOT / "capturas"), "--jobs", "2", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["summary"]["files_with_findings"], 2)
+        self.assertEqual(data["summary"]["items"], 7)
+        for cmd in ("detectar", "extraer"):
+            help_proc = self._run(cmd, "--help")
+            self.assertEqual(help_proc.returncode, 0, help_proc.stdout + help_proc.stderr)
+            self.assertIn("--jobs", help_proc.stdout)
+        bad = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "0")
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+
+    def test_cli_dir_solo_ruido_sin_errores(self):
+        noise = eth_ipv4_udp(b"x" * 40, dst_port=53)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ruido.pcap"
+            p.write_bytes(build_classic_pcap([noise]))
+            proc = self._run("detectar", "--dir", td, "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["summary"], {
+            "files": 1, "files_with_findings": 0,
+            "pdus_analyzed": 0, "anomalies_total": 0,
+        })
+        self.assertEqual(data["errors"], [])
 
     def test_cli_dir_vacia_e_inexistente_rc1(self):
         with tempfile.TemporaryDirectory() as td:

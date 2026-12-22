@@ -14,7 +14,7 @@ Migración de los detectores SMS/GSM a Rust manteniendo los scripts Python en pa
 ## Estado actual
 
 - `scripts/sms_anomaly_detector.py`: detector único; detecta V1, V2, V4/iMelody, A1, A2, A3, A7, A8, C2 y C4; subcomandos `detectar`, `extraer`, `validar` y `autotest`.
-- `tests/test_anomaly_detector.py`: 70 tests.
+- `tests/test_anomaly_detector.py`: 75 tests.
 - Capturas de ejemplo en `capturas/`:
   - `captura_anomalias_sms.pcap`
   - `captura_imelody_v4.pcap`
@@ -68,6 +68,8 @@ PORTING.md
 - Valor por defecto: `capturas` (carpeta de capturas del repositorio).
 - Leer todos los archivos `.pcap` y `.pcapng` de la carpeta, ordenados por nombre; ignorar el resto de archivos.
 - Procesar cada archivo por separado: la correlación V2 se reinicia por archivo para no mezclar capturas.
+- Lectura incremental de PCAP/PCAPNG (sin cargar el archivo completo en memoria) y filtrado para analizar solo GSMTAP (UDP/4729) y SMPP (TCP/2775/3550).
+- Paralelismo por archivos con `--jobs N` (por defecto 4; 1 = secuencial), manteniendo el orden determinista de resultados.
 - Mostrar resultados por archivo y un resumen global.
 - Mantener `--pdu "<hex>"` para analizar una PDU individual.
 - Carpeta inexistente, vacía o archivo inválido: error claro y código de salida `1`.
@@ -169,7 +171,7 @@ Esquema previsto:
 
 ### Fase 2 — Tests primero y oráculo Python
 
-1. Portar los 70 tests actuales a tests Rust manteniendo la trazabilidad con los originales.
+1. Portar los 75 tests actuales a tests Rust manteniendo la trazabilidad con los originales.
 2. Guardar salidas de referencia de los scripts Python sobre `capturas/`.
 3. Documentar en `PORTING.md` el mapa Python → Rust.
 
@@ -177,7 +179,7 @@ Esquema previsto:
 
 1. Decodificadores GSM: DCS, GSM-7, UCS-2, BCD, UDH y SCTS.
 2. Parseo de TPDU, direcciones, SMSC automático, SMPP y GSMTAP.
-3. Lectura de PCAP clásico (microsegundos/nanosegundos LE/BE), PCAPNG (IDB/EPB/SPB), enlaces Ethernet/VLAN/Linux SLL/SLL2/raw IP, GSMTAP UDP/4729 y SMPP TCP 2775/3550.
+3. Lectura incremental de PCAP clásico (microsegundos/nanosegundos LE/BE), PCAPNG (IDB/EPB/SPB), enlaces Ethernet/VLAN/Linux SLL/SLL2/raw IP, GSMTAP UDP/4729 y SMPP TCP 2775/3550, descartando el tráfico que no sea SMS/SMPP.
 
 ### Fase 4 — Detector único
 
@@ -189,7 +191,7 @@ Esquema previsto:
 ### Fase 6 — CLI común y salida
 
 1. Escaneo de carpeta `--dir` con valor por defecto `capturas`.
-2. Salida en texto y JSON.
+2. Salida en texto y JSON, con procesamiento paralelo `--jobs` (4 por defecto) y orden determinista.
 3. Menú interactivo con flechas (opción inicial JSON, Enter confirma) y flags `--json` / `--no-json`.
 4. Informe de texto discreto con colores y símbolos, respetando `NO_COLOR` y salidas no interactivas.
 5. Códigos de salida y manejo de errores por archivo.
@@ -211,7 +213,7 @@ Resultados esperados:
 - Detector único sobre `captura_anomalias_sms.pcap`: 5 anomalías (V1, V2, V4 + C2 en paquete #4, A1 en #5).
 - Detector único sobre `captura_imelody_v4.pcap`: 3 anomalías V4.
 - Detector único sobre `capturas/`: 2 archivos con hallazgos, 9 PDUs, 8 anomalías.
-- Los 70 tests Python existentes deben seguir pasando sin cambios.
+- Los 75 tests Python existentes deben seguir pasando sin cambios.
 
 ### Fase 8 — Documentación
 
