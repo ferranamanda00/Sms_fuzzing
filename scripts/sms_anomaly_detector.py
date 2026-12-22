@@ -1713,12 +1713,8 @@ class SMSAnomalyDetector:
         if mti in (0, 1):
             if extra_bytes:
                 sender_name = (sender or "").strip().lower()
-                benign_padding = (
-                    extra_bytes
-                    and all(b == 0 for b in extra_bytes)
-                    and sender_name in {"whatsapp", "facebook", "instagram", "t-bank", "tbank"}
-                )
-                if not benign_padding:
+                benign_service_sender = sender_name in {"whatsapp", "facebook", "instagram", "t-bank", "tbank"}
+                if not benign_service_sender:
                     expected = self._expected_ud_bytes(dcs, udl)
                     _add_anomaly(
                         anomalies,
@@ -2143,6 +2139,26 @@ class CovertPayloadExtractor:
                 f"Incrustados {len(ref_bytes)} bytes secretos en el campo Reference Number "
                 "del UDH (total=1, seq=1)."
             )
+        elif find_anomaly("A1") or find_anomaly("A2") or find_anomaly("A3") or find_anomaly("A7") or find_anomaly("A8"):
+            a_anom = (find_anomaly("A1") or find_anomaly("A2") or find_anomaly("A3")
+                      or find_anomaly("A7") or find_anomaly("A8"))
+            info["vector"] = a_anom["vector"]
+            vec = a_anom.get("vector", "")
+            if vec.startswith("A1") or vec.startswith("A2"):
+                info["location"] = "TP-PID (cabecera TPDU)"
+            elif vec.startswith("A3"):
+                info["location"] = "TP-DCS (cabecera TPDU)"
+            elif vec.startswith("A7") or vec.startswith("A8"):
+                info["location"] = "UDH (cabecera TP-UD)"
+            # Si también hay C2/C4, conservar payload sobrante como evidencia secundaria.
+            extra_bytes = res.get("extra_bytes") or b""
+            c_anom = find_anomaly("C2") or find_anomaly("C4")
+            if c_anom and extra_bytes:
+                info["covert_payload_hex"] = extra_bytes.hex().upper()
+                info["covert_payload_ascii"] = _escape_bytes(extra_bytes)
+                info["mechanism"] = (
+                    f"{len(extra_bytes)} bytes sobrantes fuera del TP-UD (además de {vec.split('·')[0].strip()})."
+                )
         elif find_anomaly("C2") or find_anomaly("C4"):
             c_anom = find_anomaly("C2") or find_anomaly("C4")
             extra_bytes = res.get("extra_bytes") or b""
@@ -2161,8 +2177,6 @@ class CovertPayloadExtractor:
                 )
         elif anomalies:
             info["vector"] = anomalies[0].get("vector", "Sin anomalía detectada")
-            if info["vector"].startswith("A"):
-                info["location"] = "TP-PID (cabecera TPDU)"
 
         return info
 
@@ -2309,6 +2323,11 @@ def _print_extracted_item(info: Dict[str, Any], pal: common.Palette) -> None:
     print("-" * 75)
     print(f"{pal.bold('PACKET / PDU')}  : {info['packet']} [{info['type']}] -> Destino/Origen: {info['address']}")
     print(f"{pal.bold('VECTOR CANAL')}  : {info['vector']}")
+    anomalies = info.get("anomalies") or []
+    if len(anomalies) > 1:
+        print(f"{pal.bold('ANOMALÍAS')}    : {len(anomalies)}")
+        for a in anomalies:
+            print(f"  - {a.get('vector', '')}")
     print(f"{pal.bold('UBICACIÓN')}     : {info.get('location') or 'N/A'}")
     print(f"{pal.bold('PAYLOAD HEX')}   : {_fmt_hex(info['covert_payload_hex'])}")
     print(f"{pal.bold('PAYLOAD ASCII')} : '{info['covert_payload_ascii']}'")
