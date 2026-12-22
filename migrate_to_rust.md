@@ -13,8 +13,8 @@ Migración de los detectores SMS/GSM a Rust manteniendo los scripts Python en pa
 
 ## Estado actual
 
-- `scripts/sms_anomaly_detector.py`: detector único; detecta V1, V2, V4/iMelody, A1, A2, A3, A7, A8, C2 y C4; subcomandos `detectar`, `extraer`, `validar` y `autotest`.
-- `tests/test_anomaly_detector.py`: 79 tests.
+- `scripts/sms_anomaly_detector.py`: detector único; detecta V1, V4/iMelody, A1, A2, A3, A7, A8, C2 y C4; subcomandos `detectar`, `extraer`, `validar` y `autotest`.
+- `tests/test_anomaly_detector.py`: 81 tests.
 - Capturas de ejemplo en `capturas/`:
   - `captura_anomalias_sms.pcap`
   - `captura_imelody_v4.pcap`
@@ -67,7 +67,7 @@ PORTING.md
 - Sustituir `--file <archivo>` por `--dir <CARPETA>` (alias `--carpeta`).
 - Valor por defecto: `capturas` (carpeta de capturas del repositorio).
 - Leer todos los archivos `.pcap` y `.pcapng` de la carpeta, ordenados por nombre; ignorar el resto de archivos.
-- Procesar cada archivo por separado: la correlación V2 se reinicia por archivo para no mezclar capturas.
+- Procesar cada archivo por separado para no mezclar capturas.
 - Lectura incremental de PCAP/PCAPNG (sin cargar el archivo completo en memoria) y filtrado para analizar solo GSMTAP (UDP/4729) y SMPP (TCP/2775/3550).
 - Paralelismo por archivos con `--jobs N` (por defecto 2; 1 = secuencial), manteniendo el orden determinista de resultados.
 - Progreso discreto en stderr (porcentaje/archivo) solo en terminal interactiva; `--progress` lo fuerza y `--no-progress` lo oculta. Nunca se escribe en stdout para no romper el JSON; en TTY se reescribe una sola línea y se limpia al terminar.
@@ -106,12 +106,12 @@ PORTING.md
 Ejemplo:
 
 ```text
-SMS Anomaly Detector (V1 · V2 · V4/iMelody · A1 · A2 · A3 · A7 · A8 · C2 · C4)
+SMS Anomaly Detector (V1 · V4/iMelody · A1 · A2 · A3 · A7 · A8 · C2 · C4)
 Directorio: capturas
 
 captura_anomalias_sms.pcap — 5 PDUs, 5 anomalías
   [!] Paquete #1 -> V1 ...
-  [!] Paquete #2 -> V2 ...
+  [!] Paquete #4 -> V4/C2 ...
 
 captura_imelody_v4.pcap — 4 PDUs, 3 anomalías
   [!] Paquete #2 -> V4 ...
@@ -150,7 +150,7 @@ Esquema previsto:
 ### `sms_anomaly_detector`
 
 - `detectar`: análisis de capturas o `--pdu`, con todas las reglas tratadas por igual:
-  - V1 Single Text SMS, V2 CSMS Reference Number y V4/iMelody.
+  - V1 Single Text SMS y V4/iMelody.
   - A1 SMS Silencioso / Tipo 0 (`TP-PID 0x40`).
   - A2 Replace Short Message Type 1–7 (`0x41–0x47`).
   - A3 Device Triggering (`0x48`).
@@ -158,7 +158,7 @@ Esquema previsto:
   - A8 ME De-personalization (`0x7E`).
   - C2 UDL con bytes sobrantes.
   - C4 STATUS-REPORT con UDL inconsistente o datos sobrantes.
-- `extraer`: extracción de payloads ocultos V1, V2, V4/iMelody y bytes sobrantes C2/C4.
+- `extraer`: extracción de payloads ocultos V1, V4/iMelody y bytes sobrantes C2/C4.
 - `validar`: validación de las 29 PDUs del DOCX técnico, codificaciones y marca TP-SCTS.
 - `autotest`: pruebas internas del detector.
 
@@ -172,7 +172,7 @@ Esquema previsto:
 
 ### Fase 2 — Tests primero y oráculo Python
 
-1. Portar los 79 tests actuales a tests Rust manteniendo la trazabilidad con los originales.
+1. Portar los 81 tests actuales a tests Rust manteniendo la trazabilidad con los originales.
 2. Guardar salidas de referencia de los scripts Python sobre `capturas/`.
 3. Documentar en `PORTING.md` el mapa Python → Rust.
 
@@ -184,7 +184,7 @@ Esquema previsto:
 
 ### Fase 4 — Detector único
 
-1. Implementar V1, V2, V4/iMelody, la correlación de flujo V2 y las reglas A1, A2, A3, A7, A8, C2 y C4.
+1. Implementar V1, V2, V4/iMelody, las reglas A1, A2, A3, A7, A8, C2 y C4.
 2. Implementar el extractor de payloads ocultos y los bytes sobrantes C2/C4.
 3. Portar `validar` del DOCX.
 4. Portar `autotest`.
@@ -212,10 +212,10 @@ Comparación diferencial Rust vs Python en ambas capturas y en casos PDU/SMPP.
 
 Resultados esperados:
 
-- Detector único sobre `captura_anomalias_sms.pcap`: 5 anomalías (V1, V2, V4 + C2 en paquete #4, A1 en #5).
+- Detector único sobre `captura_anomalias_sms.pcap`: 4 anomalías (V1, V4 + C2 en paquete #4, A1 en #5).
 - Detector único sobre `captura_imelody_v4.pcap`: 3 anomalías V4.
 - Detector único sobre `capturas/`: 2 archivos con hallazgos, 9 PDUs, 8 anomalías.
-- Los 79 tests Python existentes deben seguir pasando sin cambios.
+- Los 81 tests Python existentes deben seguir pasando sin cambios.
 
 ### Fase 8 — Documentación
 

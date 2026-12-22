@@ -3,7 +3,7 @@
 Sistema único de análisis forense SMS/GSM.
 
 Reúne en un solo ejecutable el parser de PDUs/SMPP/capturas, el detector de
-anomalías V1, V2, V4 (iMelody), A1, A2, A3, A7, A8, C2 y C4, el extractor de
+anomalías V1, V4 (iMelody), A1, A2, A3, A7, A8, C2 y C4, el extractor de
 payloads y el validador del documento técnico.
 
 Subcomandos:
@@ -356,13 +356,15 @@ def _read_exact(fh, size: int) -> Optional[bytes]:
 def iter_pcap_stream(
     filepath: str,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    stats: Optional[Dict[str, int]] = None,
 ) -> Iterator[Tuple[str, Any]]:
-    """Genera PDUs y mensajes SMPP de un PCAP/PCAPNG o volcado hexadecimal.
+    """Genera PDUs y mensajes SMPP/SMS de un PCAP/PCAPNG o volcado hexadecimal.
 
     La lectura es incremental: no carga el archivo completo en memoria y solo
-    emite los mensajes SMS/GSMTAP/SMPP encontrados, paquete a paquete. Si se
-    pasa ``progress_callback(bytes_leidos, bytes_totales)`` se invoca unas
-    cinco veces por segundo como máximo y al terminar.
+    emite los mensajes SMS/GSMTAP/SMPP/MAP/RP encontrados, paquete a paquete.
+    Si se pasa ``progress_callback(bytes_leidos, bytes_totales)`` se invoca
+    unas cinco veces por segundo como máximo y al terminar. Si se pasa
+    ``stats``, se actualizan contadores (packets_read, sms_candidates).
     """
     with open(filepath, 'rb') as f:
         file_size = os.fstat(f.fileno()).st_size
@@ -414,8 +416,13 @@ def iter_pcap_stream(
                     break
                 offset += incl_len
                 pkt_cnt += 1
+                if stats is not None:
+                    stats["packets_read"] = stats.get("packets_read", 0) + 1
                 report_progress(offset)
-                yield from extract_sms_from_raw_packet(pkt_cnt, network_type, pkt_payload)
+                for item in extract_sms_from_raw_packet(pkt_cnt, network_type, pkt_payload):
+                    if stats is not None:
+                        stats["sms_candidates"] = stats.get("sms_candidates", 0) + 1
+                    yield item
             report_progress(offset, force=True)
             return
 
@@ -430,6 +437,9 @@ def iter_pcap_stream(
                 for match in re.findall(r'([0-9A-Fa-f]{20,})', hex_text):
                     match_index += 1
                     try:
+                        if stats is not None:
+                            stats["packets_read"] = stats.get("packets_read", 0) + 1
+                            stats["sms_candidates"] = stats.get("sms_candidates", 0) + 1
                         yield (f"Hex Stream #{match_index}", bytes.fromhex(match))
                     except Exception:
                         pass
@@ -502,14 +512,24 @@ def iter_pcap_stream(
                         pkt_data = body[20:20 + cap_len]
                         link = link_types[interface_id] if interface_id < len(link_types) else 1
                         pkt_cnt += 1
-                        yield from extract_sms_from_raw_packet(pkt_cnt, link, pkt_data)
+                        if stats is not None:
+                            stats["packets_read"] = stats.get("packets_read", 0) + 1
+                        for item in extract_sms_from_raw_packet(pkt_cnt, link, pkt_data):
+                            if stats is not None:
+                                stats["sms_candidates"] = stats.get("sms_candidates", 0) + 1
+                            yield item
             elif block_type == 0x00000003:  # Simple Packet Block
                 if len(body) >= 4:
                     orig_len = struct.unpack(endian + 'I', body[0:4])[0]
                     pkt_data = body[4:4 + orig_len] if orig_len <= len(body) - 4 else body[4:]
                     link = link_types[0] if link_types else 1
                     pkt_cnt += 1
-                    yield from extract_sms_from_raw_packet(pkt_cnt, link, pkt_data)
+                    if stats is not None:
+                        stats["packets_read"] = stats.get("packets_read", 0) + 1
+                    for item in extract_sms_from_raw_packet(pkt_cnt, link, pkt_data):
+                        if stats is not None:
+                            stats["sms_candidates"] = stats.get("sms_candidates", 0) + 1
+                        yield item
             elif block_type == 0x00000002:  # Obsolete Packet Block
                 if len(body) >= 20:
                     interface_id = struct.unpack(endian + 'H', body[0:2])[0]
@@ -518,13 +538,668 @@ def iter_pcap_stream(
                         pkt_data = body[20:20 + cap_len]
                         link = link_types[interface_id] if interface_id < len(link_types) else 1
                         pkt_cnt += 1
-                        yield from extract_sms_from_raw_packet(pkt_cnt, link, pkt_data)
+                        if stats is not None:
+                            stats["packets_read"] = stats.get("packets_read", 0) + 1
+                        for item in extract_sms_from_raw_packet(pkt_cnt, link, pkt_data):
+                            if stats is not None:
+                                stats["sms_candidates"] = stats.get("sms_candidates", 0) + 1
+                            yield item
         report_progress(offset, force=True)
 
 
 def parse_pcap_stream(filepath: str) -> List[Tuple[str, Any]]:
     """Compatibilidad: devuelve en una lista los elementos de iter_pcap_stream."""
     return list(iter_pcap_stream(filepath))
+
+
+# ----------------------------------------------------------------------
+# Señalización SS7/SIGTRAN (SCTP/M3UA/SCCP/TCAP/MAP) y DTAP/RP
+# ----------------------------------------------------------------------
+
+M3UA_PPID = 3
+SGSAP_PPID = 0
+SCTP_CHUNK_DATA = 0
+
+# Operaciones MAP relacionadas con SMS (3GPP TS 29.002)
+MAP_SMS_OPCODES = {
+    44: "mt-forwardSM",
+    45: "reportSM-DeliveryStatus",
+    46: "mo-forwardSM",
+    66: "readyForSM",
+}
+
+
+def _ber_read_length(data: bytes, idx: int) -> Tuple[Optional[int], int]:
+    if idx >= len(data):
+        return None, idx
+    first = data[idx]
+    idx += 1
+    if first < 0x80:
+        return first, idx
+    n = first & 0x7F
+    if n == 0 or n > 4 or idx + n > len(data):
+        return None, idx
+    length = int.from_bytes(data[idx:idx + n], "big")
+    return length, idx + n
+
+
+def _ber_read_tlv(data: bytes, idx: int) -> Tuple[Optional[int], bytes, int, int]:
+    """Devuelve (tag, value, next_idx, header_start) o (None, b'', idx, idx)."""
+    if idx >= len(data):
+        return None, b"", idx, idx
+    start = idx
+    tag = data[idx]
+    idx += 1
+    if (tag & 0x1F) == 0x1F:  # tag largo (raro en TCAP/MAP)
+        if idx >= len(data):
+            return None, b"", start, start
+        tag_bytes = [tag]
+        while idx < len(data):
+            b = data[idx]
+            tag_bytes.append(b)
+            idx += 1
+            if (b & 0x80) == 0 or len(tag_bytes) > 4:
+                break
+        tag = int.from_bytes(tag_bytes[:2], "big") if len(tag_bytes) <= 2 else tag
+    length, idx = _ber_read_length(data, idx)
+    if length is None or idx + length > len(data):
+        return None, b"", start, start
+    return tag, data[idx:idx + length], idx + length, start
+
+
+def _iter_ber_tlvs(data: bytes, start: int = 0, end: Optional[int] = None):
+    if end is None:
+        end = len(data)
+    idx = start
+    while idx < end:
+        tag, value, nxt, _ = _ber_read_tlv(data, idx)
+        if tag is None or nxt <= idx:
+            break
+        yield tag, value, idx, nxt
+        idx = nxt
+
+
+def _looks_like_rpdu(data: bytes) -> bool:
+    """Heurística conservadora para RP-DATA/RP-ACK/RP-ERROR/SMS-SUBMIT-REPORT."""
+    if len(data) < 5:
+        return False
+    mti = data[0]
+    if mti not in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06):
+        return False
+    # RP-SMMA: solo MTI + MR
+    if mti == 0x06:
+        return len(data) in (2, 3)
+    # RP-ACK/ERROR: MTI + MR + optional RP-User-Data
+    if mti in (0x02, 0x03, 0x04, 0x05):
+        if len(data) < 2:
+            return False
+        if len(data) == 2:
+            return True
+        # RP-User-Data IE opcional: IEI + len + value
+        # En la práctica RP-ACK n->ms puede llevar RP-User-Data.
+        pos = 2
+        if mti in (0x04, 0x05):
+            # RP-ERROR: RP-Cause(1) + RP-User-Data-len(1)+...
+            if pos >= len(data):
+                return False
+            pos += 1  # RP-Cause
+            if pos == len(data):
+                return True
+        if pos >= len(data):
+            return True
+        udl = data[pos]
+        return pos + 1 + udl <= len(data)
+    # RP-DATA
+    if len(data) < 6:
+        return False
+    pos = 2  # MTI + MR
+    oa_len = data[pos]
+    pos += 1
+    if pos + oa_len > len(data):
+        return False
+    pos += oa_len
+    if pos >= len(data):
+        return False
+    da_len = data[pos]
+    pos += 1
+    if pos + da_len > len(data):
+        return False
+    pos += da_len
+    if pos >= len(data):
+        return False
+    udl = data[pos]
+    pos += 1
+    return pos + udl <= len(data)
+
+
+def _looks_like_tpdu(tpdu: bytes) -> bool:
+    """Validación estructural mínima de TPDU SMS para evitar falsos positivos."""
+    if len(tpdu) < 2:
+        return False
+    first = tpdu[0]
+    mti = first & 0x03
+    if mti not in (0, 1, 2):
+        return False
+    idx = 1
+    try:
+        if mti == 1:  # SUBMIT
+            idx += 1  # MR
+            if idx >= len(tpdu):
+                return False
+            digits = tpdu[idx]; idx += 1
+            if idx >= len(tpdu):
+                return False
+            toa = tpdu[idx]; idx += 1
+            if (toa & 0x80) == 0 or digits > 20:
+                return False
+            idx += (digits + 1) // 2
+        elif mti == 0:  # DELIVER
+            if idx >= len(tpdu):
+                return False
+            digits = tpdu[idx]; idx += 1
+            if idx >= len(tpdu):
+                return False
+            toa = tpdu[idx]; idx += 1
+            if (toa & 0x80) == 0 or digits > 20:
+                return False
+            idx += (digits + 1) // 2
+        else:  # STATUS-REPORT
+            idx += 1  # MR
+            if idx >= len(tpdu):
+                return False
+            digits = tpdu[idx]; idx += 1
+            if idx >= len(tpdu):
+                return False
+            toa = tpdu[idx]; idx += 1
+            if (toa & 0x80) == 0 or digits > 20:
+                return False
+            idx += (digits + 1) // 2
+        if idx > len(tpdu):
+            return False
+        # PID+DCS deben caber para SUBMIT/DELIVER; STATUS-REPORT tiene campos fijos.
+        if mti in (0, 1):
+            if idx + 2 > len(tpdu):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _parse_rpdu(rpdu: bytes) -> Optional[Dict[str, Any]]:
+    """Extrae la TPDU de un RPDU (RP-DATA). Devuelve None si no aplica."""
+    if len(rpdu) < 2:
+        return None
+    mti = rpdu[0]
+    # RP-DATA solamente: contiene TPDU en RP-User-Data.
+    if mti not in (0x00, 0x01):
+        return None
+    if not _looks_like_rpdu(rpdu):
+        return None
+    pos = 2  # MTI + RP-Message-Reference
+    oa_len = rpdu[pos]
+    pos += 1 + oa_len
+    if pos >= len(rpdu):
+        return None
+    da_len = rpdu[pos]
+    pos += 1 + da_len
+    if pos >= len(rpdu):
+        return None
+    udl = rpdu[pos]
+    pos += 1
+    if pos + udl > len(rpdu):
+        return None
+    tpdu = rpdu[pos:pos + udl]
+    if not _looks_like_tpdu(tpdu):
+        return None
+    return {
+        "mti": mti,
+        "mr": rpdu[1],
+        "tpdu": tpdu,
+    }
+
+
+def _extract_tpdus_from_rpdu_payload(payload: bytes) -> List[bytes]:
+    tpdus: List[bytes] = []
+    seen: set = set()
+    parsed = _parse_rpdu(payload)
+    if parsed and parsed["tpdu"]:
+        key = parsed["tpdu"]
+        if key not in seen:
+            seen.add(key)
+            tpdus.append(parsed["tpdu"])
+    return tpdus
+
+
+def _extract_sms_from_dtap_payload(data: bytes) -> List[Tuple[str, bytes]]:
+    """Busca CP-DATA/RP-DATA con TPDU dentro de un flujo DTAP/NAS."""
+    found: List[Tuple[str, bytes]] = []
+    seen: set = set()
+    i = 0
+    while i + 3 <= len(data):
+        # DTAP SMS: PD=0x09, TI+type. CP-DATA = 0x01.
+        if (data[i] & 0x0F) == 0x09 and data[i + 1] == 0x01:
+            # CP-User-Data IEI normalmente 0x01, longitud 1 byte.
+            # Layout común: [PD/TI][01 CP-DATA][len][RPDU...]
+            cp_len = data[i + 2]
+            rp_start = i + 3
+            rp_end = rp_start + cp_len
+            if cp_len >= 2 and rp_end <= len(data):
+                rpdu = data[rp_start:rp_end]
+                parsed = _parse_rpdu(rpdu)
+                if parsed and parsed["tpdu"] not in seen:
+                    seen.add(parsed["tpdu"])
+                    found.append(("DTAP/RP", parsed["tpdu"]))
+                    i = rp_end
+                    continue
+            # Variante con IEI de CP-User-Data: [PD/TI][01][01 IEI][len][RPDU]
+            if i + 4 <= len(data) and data[i + 2] == 0x01:
+                cp_len2 = data[i + 3]
+                rp_start2 = i + 4
+                rp_end2 = rp_start2 + cp_len2
+                if cp_len2 >= 2 and rp_end2 <= len(data):
+                    rpdu = data[rp_start2:rp_end2]
+                    parsed = _parse_rpdu(rpdu)
+                    if parsed and parsed["tpdu"] not in seen:
+                        seen.add(parsed["tpdu"])
+                        found.append(("DTAP/RP", parsed["tpdu"]))
+                        i = rp_end2
+                        continue
+        i += 1
+    return found
+
+
+def _parse_tcap_components(data: bytes) -> List[Tuple[str, bytes]]:
+    """Extrae componentes TCAP invoke/returnResult/returnError con su payload."""
+    out: List[Tuple[str, bytes]] = []
+    for tag, value, _s, _e in _iter_ber_tlvs(data, 0, len(data)):
+        name = None
+        if tag == 0xA1:
+            name = "invoke"
+        elif tag == 0xA2:
+            name = "returnResultLast"
+        elif tag == 0xA7:
+            name = "returnResult"
+        elif tag == 0xA3:
+            name = "returnError"
+        if name:
+            out.append((name, value))
+    return out
+
+
+def _parse_invoke_component(value: bytes) -> Optional[Dict[str, Any]]:
+    """Parsea invokeID y opcode local de un componente invoke."""
+    invoke_id = None
+    opcode = None
+    arg = b""
+    items = list(_iter_ber_tlvs(value, 0, len(value)))
+    for idx, (tag, val, _s, _e) in enumerate(items):
+        if tag == 0x02 and invoke_id is None:
+            invoke_id = int.from_bytes(val, "big", signed=True) if val else 0
+            continue
+        if opcode is None and tag in (0x02, 0x06):
+            opcode = int.from_bytes(val, "big") if val else None
+            continue
+        # opcode envuelto en SEQUENCE universal (constructor 0x30) visto en algunos stacks
+        if opcode is None and tag == 0x30:
+            for inner_tag, inner_val, _a, _b in _iter_ber_tlvs(val, 0, len(val)):
+                if inner_tag in (0x02, 0x06):
+                    opcode = int.from_bytes(inner_val, "big") if inner_val else None
+                    break
+            continue
+        # argumento: cualquier constructor restante
+        if tag & 0x20:
+            # si es el primer constructor y opcode ya apareció o no, tratar como argumento
+            # pero evitar confundir el opcode SEQUENCE ya consumido
+            pass
+    # argumento: último TLV constructor (típicamente 0x30 SEQUENCE)
+    for tag, val, _s, _e in reversed(items):
+        if tag & 0x20:
+            # descartar si parece el contenedor de opcode (contiene solo oid/int corto)
+            if tag == 0x30 and len(items) >= 2:
+                inner = list(_iter_ber_tlvs(val, 0, len(val)))
+                if inner and all(t in (0x02, 0x06) for t, _v, _a, _b in inner):
+                    continue
+            arg = val
+            break
+    return {"invoke_id": invoke_id, "opcode": opcode, "argument": arg}
+
+
+def _parse_return_result_component(value: bytes) -> Dict[str, Any]:
+    invoke_id = None
+    opcode = None
+    result = b""
+    items = list(_iter_ber_tlvs(value, 0, len(value)))
+    for tag, val, _s, _e in items:
+        if tag == 0x02 and invoke_id is None:
+            invoke_id = int.from_bytes(val, "big", signed=True) if val else 0
+        elif tag == 0x30 and opcode is None:
+            inner = list(_iter_ber_tlvs(val, 0, len(val)))
+            for inner_tag, inner_val, _a, _b in inner:
+                if inner_tag in (0x02, 0x06) and opcode is None:
+                    opcode = int.from_bytes(inner_val, "big") if inner_val else None
+                elif inner_tag & 0x20:
+                    result = inner_val
+            # si la secuencia no era opcode+result sino solo resultado
+            if opcode is None and inner:
+                result = val
+        elif tag & 0x20 and not result:
+            result = val
+    return {"invoke_id": invoke_id, "opcode": opcode, "result": result}
+
+
+def _extract_tpdus_from_map_argument(arg: bytes) -> List[bytes]:
+    """Extrae TPDU(s) de sm-RP-UI dentro de argumentos MAP SMS."""
+    tpdus: List[bytes] = []
+    seen: set = set()
+
+    def add(tpdu: Optional[bytes]) -> None:
+        if tpdu and tpdu not in seen and len(tpdu) >= 2:
+            seen.add(tpdu)
+            tpdus.append(tpdu)
+
+    # Recorre TLVs buscando OCTET STRING que sea RPDU válido.
+    def walk(data: bytes, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        for tag, val, _s, _e in _iter_ber_tlvs(data, 0, len(data)):
+            if tag == 0x04:  # OCTET STRING
+                parsed = _parse_rpdu(val)
+                if parsed:
+                    add(parsed["tpdu"])
+                    continue
+                # Algunas implementaciones meten TPDU directo (raro); validar suavemente.
+                if 2 <= len(val) <= 250:
+                    # no agregar a ciegas: solo si parece TPDU SMS válido por MTI
+                    first = val[0]
+                    mti = first & 0x03
+                    if mti in (0, 1, 2) and len(val) >= 10:
+                        # Evitar falsos positivos: debe parecer RPDU no parseado o TPDU
+                        pass
+            if tag & 0x20 and val:
+                walk(val, depth + 1)
+
+    walk(arg, 0)
+
+    # Fallback: escaneo lineal de OCTET STRING BER con RPDU válido.
+    i = 0
+    while i + 4 <= len(arg):
+        if arg[i] == 0x04:
+            length, lidx = _ber_read_length(arg, i + 1)
+            if length is not None and lidx + length <= len(arg):
+                candidate = arg[lidx:lidx + length]
+                parsed = _parse_rpdu(candidate)
+                if parsed:
+                    add(parsed["tpdu"])
+                i = lidx + length
+                continue
+        i += 1
+    return tpdus
+
+
+def _extract_tpdus_from_tcap(tcap: bytes) -> List[Tuple[str, bytes]]:
+    """Extrae TPDUs desde TCAP/MAP (Begin/Continue/End)."""
+    found: List[Tuple[str, bytes]] = []
+    seen: set = set()
+    if not tcap or tcap[0] not in (0x62, 0x65, 0x64, 0x67):
+        return found
+
+    # Buscar componente portion (tag 0x6C) en cualquier nivel.
+    component_payloads: List[bytes] = []
+
+    def walk_components(data: bytes, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        for tag, val, _s, _e in _iter_ber_tlvs(data, 0, len(data)):
+            if tag == 0x6C:
+                component_payloads.append(val)
+            elif tag & 0x20:
+                walk_components(val, depth + 1)
+
+    walk_components(tcap, 0)
+    if not component_payloads:
+        # a veces components vienen directo sin encontrar 0x6C por estructura rara
+        component_payloads.append(tcap)
+
+    for comp_payload in component_payloads:
+        for comp_name, comp_val in _parse_tcap_components(comp_payload):
+            tpdus: List[bytes] = []
+            label = "TCAP/MAP"
+            if comp_name == "invoke":
+                inv = _parse_invoke_component(comp_val)
+                if inv:
+                    opcode = inv.get("opcode")
+                    arg = inv.get("argument", b"")
+                    if opcode in MAP_SMS_OPCODES:
+                        label = f"MAP/{MAP_SMS_OPCODES[opcode]}"
+                        tpdus = _extract_tpdus_from_map_argument(arg)
+                    # No fallback genérico: solo operaciones SMS conocidas (evita ruido).
+            elif comp_name in ("returnResultLast", "returnResult"):
+                rr = _parse_return_result_component(comp_val)
+                result = rr.get("result", b"")
+                opcode = rr.get("opcode")
+                if result and (opcode is None or opcode in MAP_SMS_OPCODES):
+                    tpdus = _extract_tpdus_from_map_argument(result)
+                    if tpdus:
+                        label = f"MAP/{MAP_SMS_OPCODES.get(opcode, f'op-{opcode}' if opcode is not None else 'result')}"
+            for tpdu in tpdus:
+                if tpdu not in seen:
+                    seen.add(tpdu)
+                    found.append((label, tpdu))
+    return found
+
+
+def _extract_tpdus_from_sccp_udt(data: bytes) -> List[Tuple[str, bytes]]:
+    if len(data) < 5:
+        return []
+    msg_type = data[0]
+    # UDT
+    if msg_type == 0x09:
+        # class+handling(1) + ptr1 + ptr2 + ptr3
+        if len(data) < 5:
+            return []
+        ptr_data = data[4]
+        # data pointer is relative to its own position
+        data_ptr_pos = 4
+        data_pos = data_ptr_pos + ptr_data
+        if data_pos >= len(data):
+            return []
+        ud_len = data[data_pos]
+        ud_start = data_pos + 1
+        ud_end = ud_start + ud_len
+        if ud_end > len(data):
+            return []
+        user_data = data[ud_start:ud_end]
+        return _extract_tcap_or_dtap(user_data)
+    # XUDT / LUDT / XUDTS / LUDTS
+    if msg_type in (0x11, 0x13, 0x12, 0x14):
+        # XUDT: type, proto class, hop counter, p1, p2, p3, p4... (1-byte pointers)
+        # LUDT: type, proto class, hop counter, p1(2), p2(2), p3(2), p4(2) (2-byte pointers)
+        if msg_type in (0x11, 0x12):  # XUDT/XUDTS
+            if len(data) < 7:
+                return []
+            # pointers (1 byte) at 3:called,4:calling,5:data,6:segmentation/optional
+            ptr_pos = 5
+            ptr_data = data[ptr_pos]
+            if ptr_data == 0:
+                return []
+            data_pos = ptr_pos + ptr_data
+            if data_pos >= len(data):
+                return []
+            ud_len = data[data_pos]
+            ud_start = data_pos + 1
+        else:  # LUDT/LUDTS (Q.713): pointer to long data is the 3rd pointer (offset 7), 2 bytes LE
+            if len(data) < 11:
+                return []
+            ptr_pos = 7
+            ptr_data = struct.unpack_from("<H", data, ptr_pos)[0]
+            if ptr_data == 0:
+                return []
+            data_pos = ptr_pos + ptr_data
+            if data_pos + 2 > len(data):
+                # fallback defensivo: algunas trazas usan longitud de 1 byte
+                if data_pos < len(data):
+                    ud_len = data[data_pos]
+                    ud_start = data_pos + 1
+                    ud_end = ud_start + ud_len
+                    if ud_end <= len(data):
+                        return _extract_tcap_or_dtap(data[ud_start:ud_end])
+                return []
+            ud_len = struct.unpack_from("<H", data, data_pos)[0]
+            ud_start = data_pos + 2
+        ud_end = ud_start + ud_len
+        if ud_end > len(data) or ud_len == 0:
+            return []
+        return _extract_tcap_or_dtap(data[ud_start:ud_end])
+    # DT1
+    if msg_type == 0x06:
+        # type + dest local ref(3) + segment/reasm + data ptr
+        if len(data) < 6:
+            return []
+        ptr_data = data[5]
+        ptr_pos = 5
+        if ptr_data == 0:
+            return []
+        data_pos = ptr_pos + ptr_data
+        if data_pos >= len(data):
+            return []
+        ud_len = data[data_pos]
+        ud_start = data_pos + 1
+        ud_end = ud_start + ud_len
+        if ud_end > len(data) or ud_len == 0:
+            return []
+        return _extract_tcap_or_dtap(data[ud_start:ud_end])
+    return []
+
+
+def _extract_tcap_or_dtap(user_data: bytes) -> List[Tuple[str, bytes]]:
+    if not user_data:
+        return []
+    # TCAP
+    if user_data[0] in (0x62, 0x65, 0x64, 0x67):
+        found = _extract_tpdus_from_tcap(user_data)
+        if found:
+            return found
+    # DTAP SMS (BSSAP/RANAP llevan DTAP directo; BSSAP tiene un wrapper pero DTAP aparece dentro)
+    found = _extract_sms_from_dtap_payload(user_data)
+    if found:
+        return found
+    # BSSAP: discriminator 0x00/0x01 + payload; buscar DTAP embebido
+    if len(user_data) > 3 and user_data[0] in (0x00, 0x01):
+        # BSSAP header: msg type + length? (depende de variante)
+        # Intentar escanear desde offset 1/2/3
+        for off in (1, 2, 3, 4):
+            if off < len(user_data):
+                sub = _extract_sms_from_dtap_payload(user_data[off:])
+                if sub:
+                    return sub
+    # Sin heurística RPDU genérica: evita falsos positivos sobre bytes arbitrarios.
+    return []
+
+
+def _extract_tpdus_from_m3ua(payload: bytes) -> List[Tuple[str, bytes]]:
+    if len(payload) < 8:
+        return []
+    version, _reserved, msg_class, msg_type = payload[0], payload[1], payload[2], payload[3]
+    if version != 0x01:
+        return []
+    if not (msg_class == 0x01 and msg_type == 0x01):  # Transfer / Payload Data
+        return []
+    msg_len = struct.unpack(">I", payload[4:8])[0]
+    if msg_len < 8 or msg_len > len(payload):
+        msg_len = len(payload)
+    # Buscar parámetro Protocol Data (tag 0x0210)
+    pos = 8
+    while pos + 4 <= msg_len:
+        tag, plen = struct.unpack(">HH", payload[pos:pos + 4])
+        if plen < 4 or pos + plen > msg_len:
+            break
+        val = payload[pos + 4:pos + plen]
+        if tag == 0x0210 and len(val) >= 16:
+            # OPC(4) DPC(4) SI(1) NI(1) MP(1) SLS(1) + protocol data
+            si = val[8]
+            proto_data = val[12:] if len(val) > 12 else b""
+            if si == 3 and proto_data:  # SCCP
+                return _extract_tpdus_from_sccp_udt(proto_data)
+            # SI 5/6 etc no son SCCP SMS
+            return []
+        # padding
+        pad = (4 - (plen % 4)) % 4
+        pos += plen + pad
+    return []
+
+
+def _extract_tpdus_from_sgsap(payload: bytes) -> List[Tuple[str, bytes]]:
+    """Extrae TPDUs SMS de SGsAP (NAS message container con DTAP SMS)."""
+    found: List[Tuple[str, bytes]] = []
+    seen: set = set()
+    if len(payload) < 4:
+        return found
+    # SGsAP: msg_type(1), length(3) big-endian-ish? En la práctica: msg_type + 3 bytes len.
+    # Luego IEs: IEI(1) + length(2) + value. NAS message container IEI = 0x16.
+    pos = 4
+    while pos + 3 <= len(payload):
+        iei = payload[pos]
+        if pos + 3 > len(payload):
+            break
+        ie_len = struct.unpack(">H", payload[pos + 1:pos + 3])[0]
+        ie_start = pos + 3
+        ie_end = ie_start + ie_len
+        if ie_end > len(payload):
+            break
+        ie_val = payload[ie_start:ie_end]
+        if iei == 0x16:  # NAS message container
+            for label, tpdu in _extract_sms_from_dtap_payload(ie_val):
+                if tpdu not in seen:
+                    seen.add(tpdu)
+                    found.append(("SGsAP/" + label, tpdu))
+        pos = ie_end
+    # Fallback: escaneo directo
+    if not found:
+        for label, tpdu in _extract_sms_from_dtap_payload(payload):
+            if tpdu not in seen:
+                seen.add(tpdu)
+                found.append(("SGsAP/" + label, tpdu))
+    return found
+
+
+def _extract_sms_from_sctp_payload(pkt_num: int, proto: int, l4_payload: bytes) -> List[Tuple[str, Any]]:
+    results: List[Tuple[str, Any]] = []
+    if proto != 132 or len(l4_payload) < 16:
+        return results
+    # SCTP common header: src(2) dst(2) vtag(4) checksum(4)
+    src_port, dst_port = struct.unpack(">HH", l4_payload[:4])
+    pos = 12
+    seen: set = set()
+    while pos + 4 <= len(l4_payload):
+        chunk_type = l4_payload[pos]
+        chunk_flags = l4_payload[pos + 1]
+        chunk_len = struct.unpack(">H", l4_payload[pos + 2:pos + 4])[0]
+        if chunk_len < 4 or pos + chunk_len > len(l4_payload):
+            break
+        chunk_value = l4_payload[pos + 4:pos + chunk_len]
+        if chunk_type == SCTP_CHUNK_DATA and len(chunk_value) >= 12:
+            # TSN(4) stream_id(2) stream_seq(2) ppid(4) + user data
+            ppid = struct.unpack(">I", chunk_value[8:12])[0]
+            user_data = chunk_value[12:]
+            # Solo segmentos completos (B y E). Fragmentados se ignoran por ahora.
+            b_bit = (chunk_flags & 0x02) != 0
+            e_bit = (chunk_flags & 0x01) != 0
+            if b_bit and e_bit and user_data:
+                extracted: List[Tuple[str, bytes]] = []
+                if ppid == M3UA_PPID:
+                    extracted = _extract_tpdus_from_m3ua(user_data)
+                elif ppid == SGSAP_PPID:
+                    extracted = _extract_tpdus_from_sgsap(user_data)
+                for label, tpdu in extracted:
+                    key = (label, tpdu)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    results.append((f"Paquete #{pkt_num} [{label} SCTP/{src_port}->{dst_port}]", tpdu))
+        # chunks padded to 4 bytes
+        pad = (4 - (chunk_len % 4)) % 4
+        pos += chunk_len + pad
+    return results
 
 
 def extract_sms_from_raw_packet(pkt_num: int, link_type: int,
@@ -656,42 +1331,25 @@ def extract_sms_from_raw_packet(pkt_num: int, link_type: int,
                             results.append((f"Paquete #{pkt_num} [SMPP TCP/{dst_port}]", smpp_parsed))
                         pos += cmd_len
 
+    elif proto == 132:  # SCTP (SS7/SIGTRAN: M3UA/SCCP/TCAP/MAP, SGsAP)
+        results.extend(_extract_sms_from_sctp_payload(pkt_num, proto, l4_payload))
+
     return results
 
 
 class StatefulSMSAnalyzer:
-    """Correlación con estado: V2 (referencia CSMS con texto ASCII)."""
+    """Correlación con estado (sin reglas activas actualmente)."""
 
     def __init__(self):
-        self.csms_history = defaultdict(list)
+        pass
 
     def register_message(self, sender: str, recipient: str, dcs: int,
                          srr_flag: Optional[int], msg_type: str,
                          csms_info: Optional[Tuple[str, int, int]], pdu_id: str):
-        if csms_info:
-            ref_hex, total, seq = csms_info
-            csms_sender = sender if sender else f"MO->{recipient or 'DESCONOCIDO'}"
-            self.csms_history[(csms_sender, ref_hex)].append((seq, total, pdu_id))
+        return
 
     def evaluate_correlations(self) -> List[Dict[str, Any]]:
-        anomalies: List[Dict[str, Any]] = []
-
-        # V2: referencias ASCII en CSMS (correlación entre fragmentos).
-        for (sender, ref_hex), parts in self.csms_history.items():
-            if len(parts) >= 2:
-                try:
-                    ref_bytes = bytes.fromhex(ref_hex)
-                except Exception:
-                    continue
-                if len(ref_bytes) > 0 and all(32 <= b <= 126 for b in ref_bytes):
-                    ascii_str = ref_bytes.decode('ascii', errors='ignore')
-                    pdu_ids = ", ".join(p[2] for p in parts)
-                    anomalies.append({
-                        "pdu_id": f"Emisor {sender}",
-                        "vector": "V2 · CSMS Reference Number (Texto ASCII Oculto)",
-                        "details": f"El campo referencia de CSMS '0x{ref_hex}' contiene texto ASCII imprimible ('{ascii_str}') en PDUs: {pdu_ids}"
-                    })
-        return anomalies
+        return []
 
 
 class SMSAnomalyDetector:
@@ -713,6 +1371,14 @@ class SMSAnomalyDetector:
             raise ValueError("Dirección truncada (falta TOA)")
         toa = raw[start_idx]
         start_idx += 1
+        # TOA debe tener el bit 7 a 1 (3GPP TS 23.040 / 24.011). Rechaza
+        # falsos positivos por desalineación (p. ej. texto interpretado como dirección).
+        if (toa & 0x80) == 0:
+            raise ValueError(f"TOA inválido 0x{toa:02X} (bit 7 debe ser 1)")
+        # Address-Length es número de semi-octetos; el campo de dirección es
+        # de 2-12 octetos (máx. 20 semi-octetos para numérico/alfanumérico).
+        if digits_count > 20:
+            raise ValueError(f"Longitud de dirección inválida: {digits_count} semi-octetos (máx. 20)")
         num_bytes = (digits_count + 1) // 2
         if start_idx + num_bytes > len(raw):
             raise ValueError(f"Dirección BCD truncada (esperados {num_bytes} bytes)")
@@ -799,7 +1465,7 @@ class SMSAnomalyDetector:
         return anomalies
 
     # ------------------------------------------------------------------
-    # Inspección semántica (UDH: V1/V2 e iMelody/V4)
+    # Inspección semántica (UDH: V1 e iMelody/V4)
     # ------------------------------------------------------------------
     def _inspect_semantics(self, pid: int, dcs: int, udhi: int, user_data: bytes,
                            msg_type: str, mti: int, packet_id: str
@@ -810,7 +1476,6 @@ class SMSAnomalyDetector:
             'payload_after': b'', 'anomalies': []
         }
         csms_info: Optional[Tuple[str, int, int]] = None
-        clean_ascii = lambda b: all(32 <= x <= 126 for x in b) and len(b) > 0
 
         if udhi == 1 and udh_info.get('valid'):
             for ie in udh_info['ies']:
@@ -818,7 +1483,7 @@ class SMSAnomalyDetector:
                 ied = ie['ied']
                 iedl = ie['iedl']
 
-                # V1/V2: concatenación (IEI 0x00: ref 8-bit; IEI 0x08: ref 16-bit)
+                # V1: concatenación (IEI 0x00: ref 8-bit; IEI 0x08: ref 16-bit)
                 if iei in (0x00, 0x08):
                     valid_ie = True
                     if iei == 0x08:
@@ -843,11 +1508,6 @@ class SMSAnomalyDetector:
                             _add_anomaly(anomalies,
                                          "V1 · Single Text SMS (Abuso de UDH en SMS Único)",
                                          f"UDH de CSMS presente en SMS de 1 solo fragmento (total=1, seq=1). Campo referencia oculto: 0x{ref_hex}")
-                        elif total > 1 and clean_ascii(ref_bytes):
-                            ascii_val = ref_bytes.decode('ascii', errors='ignore')
-                            _add_anomaly(anomalies,
-                                         "V2 · CSMS Reference Number (Texto ASCII Oculto)",
-                                         f"Fragmento {seq}/{total} de CSMS lleva referencia con texto ASCII oculto: '{ascii_val}' (0x{ref_hex})")
 
                 # iMelody (V4): IEI 0x0C EMS Sound / iMelody Object
                 if iei == 0x0C:
@@ -1052,13 +1712,20 @@ class SMSAnomalyDetector:
         # Anomalías de longitud: C2 y C4
         if mti in (0, 1):
             if extra_bytes:
-                expected = self._expected_ud_bytes(dcs, udl)
-                _add_anomaly(
-                    anomalies,
-                    "C2 · Inconsistencia UDL (bytes sobrantes tras TP-UD)",
-                    f"UDL declara {udl} ({expected} bytes esperados), pero "
-                    f"existen bytes sobrantes ({len(extra_bytes)}): "
-                    f"0x{extra_bytes.hex()} ('{_escape_bytes(extra_bytes)}').")
+                sender_name = (sender or "").strip().lower()
+                benign_padding = (
+                    extra_bytes
+                    and all(b == 0 for b in extra_bytes)
+                    and sender_name in {"whatsapp", "facebook", "instagram", "t-bank", "tbank"}
+                )
+                if not benign_padding:
+                    expected = self._expected_ud_bytes(dcs, udl)
+                    _add_anomaly(
+                        anomalies,
+                        "C2 · Inconsistencia UDL (bytes sobrantes tras TP-UD)",
+                        f"UDL declara {udl} ({expected} bytes esperados), pero "
+                        f"existen bytes sobrantes ({len(extra_bytes)}): "
+                        f"0x{extra_bytes.hex()} ('{_escape_bytes(extra_bytes)}').")
         else:
             if has_udl:
                 expected = self._expected_ud_bytes(dcs, udl)
@@ -1084,7 +1751,7 @@ class SMSAnomalyDetector:
                     f"obligatorios sin TP-PI que declare TP-UDL: "
                     f"0x{extra_bytes.hex()} ('{_escape_bytes(extra_bytes)}').")
 
-        # Semántica UDH: V1/V2 e iMelody (V4)
+        # Semántica UDH: V1 e iMelody (V4)
         sem_anoms, csms_info, udh_info = self._inspect_semantics(
             pid, dcs, udhi, user_data, msg_type, mti, packet_id)
         anomalies.extend(sem_anoms)
@@ -1298,9 +1965,7 @@ def run_self_tests() -> bool:
         ("V1 Single Text",
          bytes.fromhex("0041000B914306103254F6000019060804112F0101EDB27B1E569741E432082EAF97C561"),
          "V1 · Single Text SMS"),
-        ("V2 CSMS Reference",
-         bytes.fromhex("0041000B914306103254F60000100608044F4B0201EDB27B1E569741"),
-         "V2 · CSMS Reference Number"),
+
         ("iMelody Padding (V4)",
          bytes.fromhex("0051000B914306103254F600040011020500454E443A494D454C4F445941424344"),
          "V4 · Melodious Sound"),
@@ -1408,7 +2073,7 @@ class CovertPayloadExtractor:
             "anomalies": anomalies,
         }
 
-        # Prioridad del vector mostrado: iMelody (V4) > V2 > V1 > C2/C4 > otras.
+        # Prioridad del vector mostrado: iMelody (V4) > V1 > C2/C4 > otras.
         def find_anomaly(prefix: str, contains: Optional[str] = None) -> Optional[Dict[str, str]]:
             for a in anomalies:
                 if a.get("vector", "").startswith(prefix):
@@ -1429,7 +2094,6 @@ class CovertPayloadExtractor:
         v4_iei = find_anomaly("V4", "IEI 0x0C")
         v4_post = find_anomaly("V4", "post-UDH")
         v4_any = v4_iei or v4_post or find_anomaly("V4")
-        v2 = find_anomaly("V2")
         v1 = find_anomaly("V1")
 
         if v4_any:
@@ -1460,31 +2124,6 @@ class CovertPayloadExtractor:
             info["covert_payload_ascii"] = _escape_bytes(hidden)
             info["mechanism"] = (
                 f"{len(hidden)} bytes ocultos tras END:IMELODY en {info['location']}."
-            )
-        elif v2:
-            ie = concat_ie()
-            ref_bytes = b""
-            total = seq = 0
-            if ie is not None:
-                if ie["iei"] == 0x08:
-                    ref_bytes, total, seq = ie["ied"][0:2], ie["ied"][2], ie["ied"][3]
-                else:
-                    ref_bytes, total, seq = ie["ied"][0:1], ie["ied"][1], ie["ied"][2]
-            elif csms:
-                ref_hex, total, seq = csms
-                try:
-                    ref_bytes = bytes.fromhex(ref_hex)
-                except Exception:
-                    ref_bytes = b""
-            ref_hex = ref_bytes.hex().upper()
-            ascii_val = ref_bytes.decode('ascii', errors='ignore')
-            info["vector"] = v2["vector"]
-            info["location"] = "UDH Reference Number"
-            info["covert_payload_hex"] = ref_hex
-            info["covert_payload_ascii"] = ascii_val
-            info["mechanism"] = (
-                f"Incrustada cadena ASCII '{ascii_val}' en el número de referencia "
-                f"del fragmento {seq}/{total} del CSMS."
             )
         elif v1:
             ie = concat_ie()
@@ -1629,7 +2268,7 @@ def decode_scts(hex_bytes: str) -> str:
 # ----------------------------------------------------------------------
 
 TOOL_NAME = "sms_anomaly_detector"
-MAIN_TITLE = "SMS Anomaly Detector (V1 · V2 · V4/iMelody · A1 · A2 · A3 · A7 · A8 · C2 · C4)"
+MAIN_TITLE = "SMS Anomaly Detector (V1 · V4/iMelody · A1 · A2 · A3 · A7 · A8 · C2 · C4)"
 
 
 def _anomaly_entries_from_result(packet_id: str, res: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1685,7 +2324,7 @@ def _print_correlation_stext(corr: List[Dict[str, Any]], pal: common.Palette) ->
     if not corr:
         return
     print("=" * 75)
-    print(pal.cyan("      ANOMALÍAS POR CORRELACIÓN DE FLUJO (V2)"))
+    print(pal.cyan("      ANOMALÍAS POR CORRELACIÓN DE FLUJO"))
     print("=" * 75)
     for ca in corr:
         print(f"- {ca['pdu_id']} -> {ca['vector']}")
@@ -1942,10 +2581,12 @@ def _analyze_detectar_capture(
         "anomalies": [],
         "errors": [],
         "summary": {},
+        "stats": {"packets_read": 0, "sms_candidates": 0},
     }
     file_detector = SMSAnomalyDetector(smsc_mode=smsc_mode)
+    stats = file_record["stats"]
     try:
-        for p_id, item in iter_pcap_stream(str(path), progress_callback):
+        for p_id, item in iter_pcap_stream(str(path), progress_callback, stats):
             if isinstance(item, dict):
                 res = file_detector.analyze_smpp_message(item, p_id)
             else:
@@ -2008,8 +2649,9 @@ def _analyze_extraer_capture(
     items: List[Dict[str, Any]] = []
     parse_errors: List[Dict[str, str]] = []
     analyzed_count = 0
+    stats = {"packets_read": 0, "sms_candidates": 0}
     try:
-        for p_name, item in iter_pcap_stream(str(path), progress_callback):
+        for p_name, item in iter_pcap_stream(str(path), progress_callback, stats):
             if isinstance(item, dict):
                 res = extractor.detector.analyze_smpp_message(item, p_name)
             else:
@@ -2030,6 +2672,7 @@ def _analyze_extraer_capture(
         "items": items,
         "correlation": corr,
         "errors": parse_errors,
+        "stats": stats,
     }
     return {"status": "ok", "record": file_record}
 
@@ -2155,6 +2798,8 @@ def _cli_detectar(args: argparse.Namespace) -> int:
     files_with_findings = 0
     total_anomalies = 0
     shown_files = 0
+    total_packets_read = 0
+    total_sms_candidates = 0
 
     try:
         for path, result in _iter_detectar_results(
@@ -2168,6 +2813,9 @@ def _cli_detectar(args: argparse.Namespace) -> int:
             file_record = result["record"]
             files_analyzed += 1
             total_pdus_analyzed += file_record["pdus_analyzed"]
+            stats = file_record.get("stats") or {}
+            total_packets_read += int(stats.get("packets_read", 0))
+            total_sms_candidates += int(stats.get("sms_candidates", 0))
             if file_record["anomalies"]:
                 files_with_findings += 1
                 total_anomalies += len(file_record["anomalies"])
@@ -2195,13 +2843,19 @@ def _cli_detectar(args: argparse.Namespace) -> int:
         progress.finish()
 
     if out_mode == common.OUTPUT_TEXT and shown_files == 0:
-        print(pal.green("✓ Sin anomalías"))
+        if total_pdus_analyzed == 0 and files_analyzed > 0:
+            print(pal.yellow("⚠ No se encontraron PDUs SMS en las capturas analizadas."))
+            print(pal.dim("  El detector busca GSMTAP (UDP/4729), SMPP (TCP/2775,3550) y SMS de señalización SS7/SIGTRAN (SCTP/M3UA/SCCP/TCAP/MAP) o DTAP/RP sobre BSSAP/RANAP/SGsAP."))
+        else:
+            print(pal.green("✓ Sin anomalías"))
 
     summary_payload = {
         "files": files_analyzed,
         "files_with_findings": files_with_findings,
         "pdus_analyzed": total_pdus_analyzed,
         "anomalies_total": total_anomalies,
+        "packets_read": total_packets_read,
+        "sms_candidates": total_sms_candidates,
     }
 
     if out_mode == common.OUTPUT_JSON:
@@ -2220,6 +2874,8 @@ def _cli_detectar(args: argparse.Namespace) -> int:
         print(f"{pal.cyan('=== RESUMEN DE ANÁLISIS ===')}")
         print(f"Archivos analizados: {summary_payload['files']}")
         print(f"Archivos con hallazgos: {summary_payload['files_with_findings']}")
+        print(f"Paquetes leídos: {summary_payload['packets_read']}")
+        print(f"Candidatos SMS extraídos: {summary_payload['sms_candidates']}")
         print(f"PDUs analizadas con éxito: {summary_payload['pdus_analyzed']}")
         print(f"Anomalías totales registradas: {summary_payload['anomalies_total']}")
 
@@ -2318,6 +2974,8 @@ def _cli_extraer(args: argparse.Namespace) -> int:
     total_items = 0
     total_corr = 0
     shown_files = 0
+    total_packets_read = 0
+    total_sms_candidates = 0
 
     try:
         for path, result in _iter_extraer_results(
@@ -2333,6 +2991,9 @@ def _cli_extraer(args: argparse.Namespace) -> int:
             corr = file_record["correlation"]
             parse_errors = file_record["errors"]
             analyzed_count = file_record["pdus_analyzed"]
+            stats = file_record.get("stats") or {}
+            total_packets_read += int(stats.get("packets_read", 0))
+            total_sms_candidates += int(stats.get("sms_candidates", 0))
             files_analyzed += 1
             total_pdus_analyzed += analyzed_count
             total_items += len(items)
@@ -2356,7 +3017,11 @@ def _cli_extraer(args: argparse.Namespace) -> int:
         progress.finish()
 
     if out_mode == common.OUTPUT_TEXT and shown_files == 0:
-        print(pal.green("Sin hallazgos que extraer."))
+        if total_pdus_analyzed == 0 and files_analyzed > 0:
+            print(pal.yellow("⚠ No se encontraron PDUs SMS en las capturas analizadas."))
+            print(pal.dim("  El detector busca GSMTAP (UDP/4729), SMPP (TCP/2775,3550) y SMS de señalización SS7/SIGTRAN (SCTP/M3UA/SCCP/TCAP/MAP) o DTAP/RP sobre BSSAP/RANAP/SGsAP."))
+        else:
+            print(pal.green("Sin hallazgos que extraer."))
 
     summary_payload = {
         "files": files_analyzed,
@@ -2364,6 +3029,8 @@ def _cli_extraer(args: argparse.Namespace) -> int:
         "pdus_analyzed": total_pdus_analyzed,
         "items": total_items,
         "correlated_anomalies": total_corr,
+        "packets_read": total_packets_read,
+        "sms_candidates": total_sms_candidates,
     }
 
     if out_mode == common.OUTPUT_JSON:
@@ -2380,6 +3047,7 @@ def _cli_extraer(args: argparse.Namespace) -> int:
         common.emit_json(payload)
     else:
         print(f"Resumen: {summary_payload['files']} archivos · "
+              f"{summary_payload['packets_read']} paquetes · "
               f"{summary_payload['pdus_analyzed']} PDUs · "
               f"{summary_payload['items']} items extraídos · "
               f"{summary_payload['correlated_anomalies']} correlaciones")
@@ -2494,7 +3162,7 @@ def _progress_enabled(args: argparse.Namespace) -> bool:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sms_anomaly_detector.py",
-        description="Sistema único de análisis forense de anomalías SMS/GSM (V1, V2, V4/iMelody, A1, A2, A3, A7, A8, C2 y C4).",
+        description="Sistema único de análisis forense de anomalías SMS/GSM (V1, V4/iMelody, A1, A2, A3, A7, A8, C2 y C4).",
         epilog=(
             "Ejemplos:\n"
             "  python scripts/sms_anomaly_detector.py detectar\n"
@@ -2560,7 +3228,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ext = sub.add_parser(
         "extraer",
         help="extraer payloads ocultos de una carpeta de capturas, un archivo o una PDU",
-        description="Extrae payloads ocultos V1/V2/V4 y bytes sobrantes C2/C4 de capturas, un archivo o una PDU.",
+        description="Extrae payloads ocultos V1/V4 y bytes sobrantes C2/C4 de capturas, un archivo o una PDU.",
         epilog=(
             "Ejemplos:\n"
             "  python scripts/sms_anomaly_detector.py extraer\n"
@@ -2611,7 +3279,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_test = sub.add_parser(
         "autotest",
         help="ejecutar las pruebas internas del detector",
-        description="Ejecuta las pruebas internas de todas las reglas (V1, V2, V4, A1, A2, A3, A7, A8, C2 y C4). La salida es siempre texto.",
+        description="Ejecuta las pruebas internas de todas las reglas (V1, V4, A1, A2, A3, A7, A8, C2 y C4). La salida es siempre texto.",
         epilog="Códigos de salida: 0 todas las pruebas OK, 1 alguna prueba falló.",
     )
     p_test.set_defaults(handler=_cli_autotest)

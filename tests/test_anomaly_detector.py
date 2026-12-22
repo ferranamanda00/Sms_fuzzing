@@ -168,11 +168,12 @@ class TestDetectorFixes(unittest.TestCase):
         for res in results:
             self.assertNotIn("error", res)
             for a in res["anomalies"]:
-                self.assertTrue(a["vector"].startswith(("V1", "V2", "V4", "A1", "C2")), a)
+                self.assertTrue(a["vector"].startswith(("V1", "V4", "A1", "C2")), a)
         corr = detector.finalize_correlation()
         self.assertEqual(corr, [])
         self.assertTrue(any("V1" in a["vector"] for a in results[0]["anomalies"]))
-        self.assertTrue(any("V2" in a["vector"] for a in results[1]["anomalies"]))
+        self.assertFalse(any("V2" in a["vector"] for a in results[1]["anomalies"]))
+        self.assertEqual(results[1]["anomalies"], [])
         self.assertEqual(results[2]["anomalies"], [])
         self.assertEqual(results[3]["user_data_hex"],
                          "03260100454e443a494d454c4f4459414243")
@@ -222,14 +223,16 @@ class TestDetectorFixes(unittest.TestCase):
         corr = d.finalize_correlation()
         self.assertFalse(any("V6" in a["vector"] for a in corr))
 
-    def test_v1_v2_v4_udh_checks(self):
+    def test_v1_v4_udh_checks(self):
         d = sms.SMSAnomalyDetector()
         v1 = d.analyze_pdu_bytes(make_deliver(udh=True, ud=bytes.fromhex("060804112f0101") + b"hola", udl=11), "v1")
         self.assertTrue(any("V1" in a["vector"] for a in v1["anomalies"]))
+        # V2 eliminado: una referencia CSMS imprimible no se considera anomalía.
         for seq, label in ((1, "v2a"), (2, "v2b")):
             udh = bytes.fromhex("0608044f4b0201") if seq == 1 else bytes.fromhex("0608044f4b0202")
             res = d.analyze_pdu_bytes(make_deliver(udh=True, ud=udh + b"hola", udl=11), label)
-            self.assertTrue(any("V2" in a["vector"] for a in res["anomalies"]))
+            self.assertFalse(any("V2" in a["vector"] for a in res["anomalies"]))
+            self.assertEqual(res["anomalies"], [])
         v3 = d.analyze_pdu_bytes(make_deliver(udh=True, ud=bytes.fromhex("060504158a112f") + b"hola", udl=11), "v3")
         self.assertFalse(any("V3" in a["vector"] for a in v3["anomalies"]))
         # V4 dentro de IEI 0x0C
@@ -307,6 +310,79 @@ class TestDetectorFixes(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertIn("GSMTAP", items[0][0])
         self.assertTrue(bytes(items[0][1]).startswith(bytes.fromhex("0041000b")))
+
+
+def _build_map_mt_forward_sm_pcap(tpdu: bytes) -> bytes:
+    def tlv(tag, val):
+        l = len(val)
+        if l < 128:
+            lb = bytes([l])
+        elif l < 256:
+            lb = bytes([0x81, l])
+        else:
+            lb = bytes([0x82, (l >> 8) & 0xFF, l & 0xFF])
+        return bytes([tag]) + lb + val
+
+    rpdu = bytes([0x01, 0x00, 0x01, 0x00, 0x00, len(tpdu)]) + tpdu
+    imsi = tlv(0x80, bytes.fromhex("368010010393456F"))
+    oa = tlv(0x84, bytes.fromhex("912143658709"))
+    sm_rp_ui = tlv(0x04, rpdu)
+    arg = tlv(0x30, imsi + oa + sm_rp_ui)
+    invoke = tlv(0xA1, tlv(0x02, b"\x01") + tlv(0x02, bytes([44])) + arg)
+    components = tlv(0x6C, invoke)
+    tcap_begin = tlv(0x62, tlv(0x48, b"\x12\x34\x56\x78") + components)
+
+    called = bytes([0x0C, 0x92, 0x00])
+    calling = bytes([0x0C, 0x92, 0x00])
+    called_param = bytes([len(called)]) + called
+    calling_param = bytes([len(calling)]) + calling
+    data_param = bytes([len(tcap_begin)]) + tcap_begin
+    p1 = 3
+    p2 = 2 + len(called_param)
+    p3 = 1 + len(called_param) + len(calling_param)
+    sccp = bytes([0x09, 0x00, p1, p2, p3]) + called_param + calling_param + data_param
+
+    proto_data = struct.pack(">IIBBBB", 1, 2, 3, 0, 0, 0) + sccp
+    pad = (4 - (len(proto_data) % 4)) % 4
+    m3ua_param = struct.pack(">HH", 0x0210, 4 + len(proto_data)) + proto_data + (b"\x00" * pad)
+    m3ua = bytes([0x01, 0x00, 0x01, 0x01]) + struct.pack(">I", 8 + len(m3ua_param)) + m3ua_param
+
+    chunk_val = struct.pack(">IHHi", 1, 1, 0, 3) + m3ua
+    chunk = bytes([0, 3]) + struct.pack(">H", 4 + len(chunk_val)) + chunk_val
+    chunk += b"\x00" * ((4 - (len(chunk) % 4)) % 4)
+    sctp = struct.pack(">HHII", 2905, 2905, 0, 0) + chunk
+
+    ip_hdr = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(sctp), 0, 0, 64, 132, 0,
+                         bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2]))
+    ssum = sum(struct.unpack(">" + "H" * (len(ip_hdr) // 2), ip_hdr))
+    while ssum >> 16:
+        ssum = (ssum & 0xFFFF) + (ssum >> 16)
+    csum = (~ssum) & 0xFFFF
+    ip_hdr = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(sctp), 0, 0, 64, 132, csum,
+                         bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2]))
+    frame = bytes.fromhex("00112233445566778899aabb0800") + ip_hdr + sctp
+    return build_classic_pcap([frame])
+
+
+def _build_sgsap_dtap_pcap(tpdu: bytes) -> bytes:
+    rpdu = bytes([0x01, 0x00, 0x01, 0x00, 0x00, len(tpdu)]) + tpdu
+    dtap = bytes([0x09, 0x01, len(rpdu)]) + rpdu
+    ie = bytes([0x16]) + struct.pack(">H", len(dtap)) + dtap
+    sgsap = bytes([0x07, 0x00, 0x00, len(ie)]) + ie
+    chunk_val = struct.pack(">IHHi", 1, 1, 0, 0) + sgsap
+    chunk = bytes([0, 3]) + struct.pack(">H", 4 + len(chunk_val)) + chunk_val
+    chunk += b"\x00" * ((4 - (len(chunk) % 4)) % 4)
+    sctp = struct.pack(">HHII", 29118, 29118, 0, 0) + chunk
+    ip_hdr = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(sctp), 0, 0, 64, 132, 0,
+                         bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2]))
+    ssum = sum(struct.unpack(">" + "H" * (len(ip_hdr) // 2), ip_hdr))
+    while ssum >> 16:
+        ssum = (ssum & 0xFFFF) + (ssum >> 16)
+    csum = (~ssum) & 0xFFFF
+    ip_hdr = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(sctp), 0, 0, 64, 132, csum,
+                         bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2]))
+    frame = bytes.fromhex("00112233445566778899aabb0800") + ip_hdr + sctp
+    return build_classic_pcap([frame])
 
 
 class TestPCAPParsers(unittest.TestCase):
@@ -450,7 +526,8 @@ class TestExtractor(unittest.TestCase):
                  for name, item in items]
         self.assertEqual(len(infos), 5)
         self.assertTrue(infos[0]["vector"].startswith("V1"))
-        self.assertTrue(infos[1]["vector"].startswith("V2"))
+        self.assertTrue(infos[1]["vector"].startswith("Sin anomalía"))
+        self.assertEqual(infos[1]["covert_payload_hex"], "")
         self.assertTrue(infos[2]["vector"].startswith("Sin anomalía"))
         self.assertEqual(infos[2]["covert_payload_hex"], "")
         self.assertTrue(infos[3]["vector"].startswith("V4"))
@@ -586,7 +663,7 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(data["summary"]["files"], 2)
         self.assertEqual(data["summary"]["pdus_analyzed"], 9)
         self.assertEqual(data["summary"]["files_with_findings"], 2)
-        self.assertEqual(data["summary"]["anomalies_total"], 8)
+        self.assertEqual(data["summary"]["anomalies_total"], 7)
         self.assertNotIn("medium", data["summary"])
         self.assertNotIn("high_critical", data["summary"])
         self.assertEqual(data["errors"], [])
@@ -594,10 +671,10 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(names, ["captura_anomalias_sms.pcap", "captura_imelody_v4.pcap"])
         first = data["files"][0]
         self.assertEqual(first["pdus_analyzed"], 5)
-        self.assertEqual(first["summary"], {"total": 5})
+        self.assertEqual(first["summary"], {"total": 4})
         vectors = [a["vector"] for a in first["anomalies"]]
         self.assertTrue(any(v.startswith("V1") for v in vectors))
-        self.assertTrue(any(v.startswith("V2") for v in vectors))
+        self.assertFalse(any(v.startswith("V2") for v in vectors))
         self.assertTrue(any(v.startswith("V4") for v in vectors))
         self.assertTrue(any(v.startswith("C2") for v in vectors))
         self.assertTrue(any(v.startswith("A1") for v in vectors))
@@ -620,7 +697,7 @@ class TestCLI(unittest.TestCase):
         data = json.loads(proc.stdout)
         self.assertEqual(len(data["files"]), 1)
         self.assertEqual(Path(data["file"]).resolve(), CAPTURE.resolve())
-        self.assertEqual(data["summary"]["anomalies_total"], 5)
+        self.assertEqual(data["summary"]["anomalies_total"], 4)
         self.assertNotIn("high_critical", data["summary"])
         self.assertNotIn("medium", data["summary"])
 
@@ -963,6 +1040,96 @@ class TestDiscardedDoNotAlert(unittest.TestCase):
                         vector)
 
 
+    def test_sctp_m3ua_map_mt_forward_sm_extracts_tpdu(self):
+        tpdu = bytes.fromhex("400b914306103254f60004622151214365800b060804112f0101686f6c61")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "map.pcap"
+            p.write_bytes(_build_map_mt_forward_sm_pcap(tpdu))
+            items = sms.parse_pcap_stream(str(p))
+            self.assertEqual(len(items), 1)
+            name, payload = items[0]
+            self.assertIn("MAP/mt-forwardSM", name)
+            res = sms.SMSAnomalyDetector().analyze_pdu_bytes(payload, name)
+            self.assertNotIn("error", res)
+            self.assertTrue(any("V1" in a["vector"] for a in res.get("anomalies", [])))
+
+    def test_sgsap_nas_dtap_extracts_tpdu(self):
+        tpdu = bytes.fromhex("400b914306103254f60004622151214365800b060804112f0101686f6c61")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sgsap.pcap"
+            p.write_bytes(_build_sgsap_dtap_pcap(tpdu))
+            stats = {}
+            items = list(sms.iter_pcap_stream(str(p), stats=stats))
+            self.assertEqual(len(items), 1)
+            name, payload = items[0]
+            self.assertIn("SGsAP", name)
+            res = sms.SMSAnomalyDetector().analyze_pdu_bytes(payload, name)
+            self.assertTrue(any("V1" in a["vector"] for a in res.get("anomalies", [])))
+            self.assertEqual(stats.get("packets_read"), 1)
+            self.assertEqual(stats.get("sms_candidates"), 1)
+
+    def test_sccp_xudt_ludt_extract_sms(self):
+        # Construye TCAP/MAP mt-forwardSM mínimo (como en el fixture MAP) y lo envuelve en SCCP XUDT/LUDT.
+        tpdu = bytes.fromhex("400b914306103254f60004622151214365800b060804112f0101686f6c61")
+        def tlv(tag, val):
+            l = len(val)
+            if l < 128:
+                lb = bytes([l])
+            elif l < 256:
+                lb = bytes([0x81, l])
+            else:
+                lb = bytes([0x82, (l >> 8) & 0xFF, l & 0xFF])
+            return bytes([tag]) + lb + val
+        rpdu = bytes([0x01, 0x00, 0x01, 0x00, 0x00, len(tpdu)]) + tpdu
+        imsi = tlv(0x80, bytes.fromhex("368010010393456F"))
+        oa = tlv(0x84, bytes.fromhex("912143658709"))
+        sm_rp_ui = tlv(0x04, rpdu)
+        arg = tlv(0x30, imsi + oa + sm_rp_ui)
+        invoke = tlv(0xA1, tlv(0x02, b"\x01") + tlv(0x02, bytes([44])) + arg)
+        components = tlv(0x6C, invoke)
+        tcap_begin = tlv(0x62, tlv(0x48, b"\x12\x34\x56\x78") + components)
+        called = bytes([0x0C, 0x92, 0x00])
+        calling = bytes([0x0C, 0x92, 0x00])
+
+        # XUDT: type,class,hop,p1,p2,p3,p4 + params (called, calling, data)
+        # pointers relative to pointer position (p3 = data pointer at offset 5)
+        called_off = 7
+        calling_off = called_off + 1 + len(called)
+        data_off = calling_off + 1 + len(calling)
+        p1 = called_off - 3
+        p2 = calling_off - 4
+        p3 = data_off - 5
+        p4 = 0
+        data_param = bytes([len(tcap_begin)]) + tcap_begin
+        xudt = bytes([0x11, 0x01, 0x0F, p1, p2, p3, p4]) + bytes([len(called)]) + called + bytes([len(calling)]) + calling + data_param
+        items = sms._extract_tpdus_from_sccp_udt(xudt)
+        self.assertEqual(len(items), 1)
+        self.assertIn("MAP/mt-forwardSM", items[0][0])
+        self.assertEqual(items[0][1], tpdu)
+
+        # LUDT: 2-byte pointers
+        lp1 = 8  # after 4 pointers of 2 bytes (offsets 3-10 = 8 bytes), relative to pos3? easier compute
+        # build params block
+        params = bytes([len(called)]) + called + bytes([len(calling)]) + calling + struct.pack("<H", len(tcap_begin)) + tcap_begin
+        # pointer to called at pos 3, to calling at 5, to data at 7, to optional at 9
+        # called is at offset 11 (start of params) => pointer at 3 is 11-3 = 8
+        # calling at 11+1+len(called) => pointer at 5 is (11+1+len(called)) - 5
+        # data at 11+1+len(called)+1+len(calling) => pointer at 7 is that - 7
+        called_off = 11
+        calling_off = called_off + 1 + len(called)
+        data_off = calling_off + 1 + len(calling)
+        ludt = bytes([0x13, 0x01, 0x0F])
+        ludt += struct.pack("<H", called_off - 3)
+        ludt += struct.pack("<H", calling_off - 5)
+        ludt += struct.pack("<H", data_off - 7)
+        ludt += struct.pack("<H", 0)
+        ludt += params
+        items2 = sms._extract_tpdus_from_sccp_udt(ludt)
+        self.assertEqual(len(items2), 1)
+        self.assertIn("MAP/mt-forwardSM", items2[0][0])
+        self.assertEqual(items2[0][1], tpdu)
+
+
 class TestCaptureAndCLI(unittest.TestCase):
     def test_captura_reglas_unificadas(self):
         det = sms.SMSAnomalyDetector()
@@ -1069,7 +1236,7 @@ class TestCaptureAndCLI(unittest.TestCase):
                          "--json", "--progress", "--jobs", "2")
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         data = json.loads(proc.stdout)
-        self.assertEqual(data["summary"]["anomalies_total"], 8)
+        self.assertEqual(data["summary"]["anomalies_total"], 7)
         self.assertIn("Progreso", proc.stderr)
         quiet = self._run("detectar", "--dir", str(ROOT / "capturas"),
                           "--json", "--no-progress", "--jobs", "2")
@@ -1108,6 +1275,7 @@ class TestCaptureAndCLI(unittest.TestCase):
         self.assertEqual(data["summary"], {
             "files": 1, "files_with_findings": 0,
             "pdus_analyzed": 0, "anomalies_total": 0,
+            "packets_read": 1, "sms_candidates": 0,
         })
         self.assertEqual(data["errors"], [])
 
