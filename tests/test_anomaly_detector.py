@@ -325,6 +325,61 @@ class TestPCAPParsers(unittest.TestCase):
         self.assertEqual(len(items_ng), 1)
         self.assertIn("GSMTAP", items_ng[0][0])
 
+    def test_iter_pcap_stream_reporta_progreso(self):
+        events = []
+        items = list(sms.iter_pcap_stream(
+            str(CAPTURE), lambda current, total: events.append((current, total))))
+        self.assertEqual(len(items), 5)
+        size = CAPTURE.stat().st_size
+        self.assertTrue(events)
+        self.assertEqual(events[0], (0, size))
+        self.assertEqual(events[-1], (size, size))
+        currents = [current for current, _ in events]
+        self.assertEqual(currents, sorted(currents))
+
+    def test_progress_reporter_discreto_en_stderr(self):
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "a.pcap"
+            p2 = Path(td) / "b.pcap"
+            p1.write_bytes(b"x" * 100)
+            p2.write_bytes(b"x" * 100)
+            stream = io.StringIO()
+            reporter = sms._ProgressReporter(
+                [p1, p2], True, sequential=False, stream=stream)
+            reporter.update(0, 50)
+            reporter.file_done(0)
+            reporter.update(1, 100)
+            reporter.file_done(1)
+            reporter.finish()
+            output = stream.getvalue()
+            self.assertIn("Progreso", output)
+            self.assertIn("archivos 2/2", output)
+            self.assertTrue(output.rstrip().endswith("archivos 2/2"))
+        # Desactivado no escribe nada
+        silent = io.StringIO()
+        reporter_off = sms._ProgressReporter([p1], False, stream=silent)
+        reporter_off.update(0, 100)
+        reporter_off.finish()
+        self.assertEqual(silent.getvalue(), "")
+
+    def test_progress_reporter_tty_limpia_la_linea(self):
+        class FakeTTY(io.StringIO):
+            def isatty(self):
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "captura.pcap"
+            p.write_bytes(b"x" * 100)
+            stream = FakeTTY()
+            reporter = sms._ProgressReporter(
+                [p], True, sequential=True, stream=stream)
+            reporter.set_active(0)
+            reporter.update(0, 50)
+            self.assertIn("\r", stream.getvalue())
+            self.assertIn("Progreso", stream.getvalue())
+            reporter.finish()
+            self.assertTrue(stream.getvalue().endswith("\r\x1b[2K"))
+
     def test_capture_classic_and_nanoseconds(self):
         items = sms.parse_pcap_stream(str(CAPTURE))
         self.assertEqual(len(items), 5)
@@ -1009,6 +1064,24 @@ class TestCaptureAndCLI(unittest.TestCase):
         self.assertEqual(text_seq.returncode, text_par.returncode)
         self.assertEqual(text_seq.stdout, text_par.stdout)
 
+    def test_cli_progreso_por_stderr_sin_romper_json(self):
+        proc = self._run("detectar", "--dir", str(ROOT / "capturas"),
+                         "--json", "--progress", "--jobs", "2")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["summary"]["anomalies_total"], 8)
+        self.assertIn("Progreso", proc.stderr)
+        quiet = self._run("detectar", "--dir", str(ROOT / "capturas"),
+                          "--json", "--no-progress", "--jobs", "2")
+        self.assertEqual(quiet.returncode, 2, quiet.stdout + quiet.stderr)
+        json.loads(quiet.stdout)
+        self.assertEqual(quiet.stderr, "")
+        ext = self._run("extraer", "--dir", str(ROOT / "capturas"),
+                        "--json", "--progress", "--jobs", "1")
+        self.assertEqual(ext.returncode, 0, ext.stdout + ext.stderr)
+        self.assertEqual(json.loads(ext.stdout)["summary"]["items"], 7)
+        self.assertIn("Progreso", ext.stderr)
+
     def test_cli_extraer_jobs_y_ayuda(self):
         proc = self._run("extraer", "--dir", str(ROOT / "capturas"), "--jobs", "2", "--json")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1019,6 +1092,8 @@ class TestCaptureAndCLI(unittest.TestCase):
             help_proc = self._run(cmd, "--help")
             self.assertEqual(help_proc.returncode, 0, help_proc.stdout + help_proc.stderr)
             self.assertIn("--jobs", help_proc.stdout)
+            self.assertIn("--progress", help_proc.stdout)
+            self.assertIn("--no-progress", help_proc.stdout)
         bad = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "0")
         self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
 

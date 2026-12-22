@@ -17,21 +17,32 @@ from __future__ import annotations
 
 import argparse
 import html
+import multiprocessing
 import os
 import re
 import struct
 import sys
+import threading
+import time
 import zipfile
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from queue import Empty
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import sms_cli_common as common
 
 if hasattr(sys.stdout, 'reconfigure'):
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
+if hasattr(sys.stderr, 'reconfigure'):
+    try:
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
         pass
 
@@ -342,17 +353,38 @@ def _read_exact(fh, size: int) -> Optional[bytes]:
     return data if len(data) == size else None
 
 
-def iter_pcap_stream(filepath: str) -> Iterator[Tuple[str, Any]]:
+def iter_pcap_stream(
+    filepath: str,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+) -> Iterator[Tuple[str, Any]]:
     """Genera PDUs y mensajes SMPP de un PCAP/PCAPNG o volcado hexadecimal.
 
     La lectura es incremental: no carga el archivo completo en memoria y solo
-    emite los mensajes SMS/GSMTAP/SMPP encontrados, paquete a paquete.
+    emite los mensajes SMS/GSMTAP/SMPP encontrados, paquete a paquete. Si se
+    pasa ``progress_callback(bytes_leidos, bytes_totales)`` se invoca unas
+    cinco veces por segundo como máximo y al terminar.
     """
     with open(filepath, 'rb') as f:
         file_size = os.fstat(f.fileno()).st_size
+        last_report = 0.0
+
+        def report_progress(current: int, force: bool = False) -> None:
+            nonlocal last_report
+            if progress_callback is None:
+                return
+            now = time.monotonic()
+            if not force and last_report and now - last_report < 0.2:
+                return
+            last_report = now
+            try:
+                progress_callback(current, file_size)
+            except Exception:
+                pass
+
         magic = f.read(4)
         if len(magic) < 4:
             return
+        report_progress(0, force=True)
 
         classic_magics = {
             b'\xd4\xc3\xb2\xa1': '<',
@@ -382,13 +414,18 @@ def iter_pcap_stream(filepath: str) -> Iterator[Tuple[str, Any]]:
                     break
                 offset += incl_len
                 pkt_cnt += 1
+                report_progress(offset)
                 yield from extract_sms_from_raw_packet(pkt_cnt, network_type, pkt_payload)
+            report_progress(offset, force=True)
             return
 
         if magic != b'\x0a\x0d\x0d\x0a':  # Volcado textual de PDUs hexadecimales
             f.seek(0)
             match_index = 0
+            bytes_read = 0
             for raw_line in f:
+                bytes_read += len(raw_line)
+                report_progress(bytes_read)
                 hex_text = raw_line.decode('ascii', errors='ignore')
                 for match in re.findall(r'([0-9A-Fa-f]{20,})', hex_text):
                     match_index += 1
@@ -396,6 +433,7 @@ def iter_pcap_stream(filepath: str) -> Iterator[Tuple[str, Any]]:
                         yield (f"Hex Stream #{match_index}", bytes.fromhex(match))
                     except Exception:
                         pass
+            report_progress(bytes_read, force=True)
             return
 
         # PCAPNG: leer bloque a bloque sin cargar el archivo completo.
@@ -434,6 +472,7 @@ def iter_pcap_stream(filepath: str) -> Iterator[Tuple[str, Any]]:
                     break
                 offset += block_len - 12
                 link_types = []
+                report_progress(offset)
                 continue
 
             length_raw = _read_exact(f, 4)
@@ -448,6 +487,7 @@ def iter_pcap_stream(filepath: str) -> Iterator[Tuple[str, Any]]:
             if rest is None:
                 break
             offset += block_len - 8
+            report_progress(offset)
             body = rest[:-4]
 
             if block_type == 0x00000001:  # Interface Description Block
@@ -479,6 +519,7 @@ def iter_pcap_stream(filepath: str) -> Iterator[Tuple[str, Any]]:
                         link = link_types[interface_id] if interface_id < len(link_types) else 1
                         pkt_cnt += 1
                         yield from extract_sms_from_raw_packet(pkt_cnt, link, pkt_data)
+        report_progress(offset, force=True)
 
 
 def parse_pcap_stream(filepath: str) -> List[Tuple[str, Any]]:
@@ -1670,8 +1711,226 @@ def _resolve_capture_paths(args: argparse.Namespace) -> Tuple[Optional[List[Path
     return paths, directory, None, None
 
 
-def _analyze_detectar_capture(path_str: str, smsc_mode: str,
-                              check_format: bool) -> Dict[str, Any]:
+def _format_progress_bytes(value: int) -> str:
+    if value >= 1024 ** 3:
+        return f"{value / (1024 ** 3):.2f} GB"
+    if value >= 1024 ** 2:
+        return f"{value / (1024 ** 2):.1f} MB"
+    if value >= 1024:
+        return f"{value / 1024:.0f} KB"
+    return f"{value} B"
+
+
+class _ProgressReporter:
+    """Progreso discreto por stderr; nunca escribe en stdout."""
+
+    def __init__(self, paths: List[Path], enabled: bool, *,
+                 sequential: bool = True, stream=None):
+        self.enabled = bool(enabled)
+        self.stream = stream if stream is not None else sys.stderr
+        self.palette = common.Palette(common.colors_enabled(self.stream))
+        self.is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        self.sequential = sequential
+        self.paths = list(paths)
+        self.sizes: List[int] = []
+        for path in self.paths:
+            try:
+                self.sizes.append(path.stat().st_size)
+            except OSError:
+                self.sizes.append(0)
+        self.currents = [0] * len(self.paths)
+        self.total_bytes = sum(self.sizes)
+        self.total_files = len(self.paths)
+        self.completed = 0
+        self.active_index = 0
+        self._lock = threading.Lock()
+        self._last_line = ""
+        self._last_step = -1
+
+    def _state(self) -> Tuple[str, int]:
+        read = sum(self.currents)
+        total = self.total_bytes
+        pct = int(read * 100 / total) if total > 0 else 0
+        if total > 0 and read >= total:
+            pct = 100
+        parts = [f"Progreso {pct:3d}%"]
+        if total > 0:
+            parts.append(
+                f"({_format_progress_bytes(read)}/{_format_progress_bytes(total)})"
+            )
+        parts.append(f"archivos {self.completed}/{self.total_files}")
+        if self.sequential and self.paths and 0 <= self.active_index < len(self.paths):
+            parts.append(self.paths[self.active_index].name)
+        return "  " + " · ".join(parts), pct
+
+    def _emit(self, force: bool = False) -> None:
+        if not self.enabled:
+            return
+        line, pct = self._state()
+        if self.is_tty:
+            if line == self._last_line and not force:
+                return
+            self.stream.write("\r\x1b[2K" + self.palette.dim(line))
+            self.stream.flush()
+            self._last_line = line
+            return
+        step = pct // 10
+        if not force and step <= self._last_step:
+            return
+        if force and line == self._last_line:
+            return
+        self.stream.write(line + "\n")
+        self.stream.flush()
+        self._last_line = line
+        self._last_step = step
+
+    def _clear_line_locked(self) -> None:
+        if self._last_line:
+            self.stream.write("\r\x1b[2K")
+            self.stream.flush()
+            self._last_line = ""
+
+    def update(self, index: int, current: int) -> None:
+        if not self.enabled or not (0 <= index < len(self.paths)):
+            return
+        with self._lock:
+            size = self.sizes[index]
+            value = current if size <= 0 else min(max(0, current), size)
+            if value > self.currents[index]:
+                self.currents[index] = value
+            self._emit()
+
+    def set_active(self, index: int) -> None:
+        if not (0 <= index < len(self.paths)):
+            return
+        with self._lock:
+            self.active_index = index
+            self._emit()
+
+    def file_done(self, index: int) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            if 0 <= index < len(self.paths):
+                size = self.sizes[index]
+                if size > 0:
+                    self.currents[index] = size
+                if self.sequential:
+                    self.active_index = min(index + 1, len(self.paths) - 1)
+            self.completed += 1
+            self._emit(force=True)
+
+    @contextmanager
+    def paused(self):
+        """Pausa la línea de progreso mientras el proceso principal imprime."""
+        if not self.enabled:
+            yield
+            return
+        with self._lock:
+            if self.is_tty:
+                self._clear_line_locked()
+            yield
+
+    def finish(self) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            if self.is_tty:
+                self._clear_line_locked()
+            else:
+                self._emit(force=True)
+
+
+_WORKER_PROGRESS_QUEUE: Any = None
+
+
+def _init_worker_progress(progress_queue: Any) -> None:
+    global _WORKER_PROGRESS_QUEUE
+    _WORKER_PROGRESS_QUEUE = progress_queue
+
+
+def _worker_progress_callback(index: int) -> Callable[[int, int], None]:
+    q = _WORKER_PROGRESS_QUEUE
+    if q is None:
+        return lambda _current, _total: None
+
+    def callback(current: int, _total: int) -> None:
+        try:
+            q.put_nowait((index, current))
+        except Exception:
+            pass
+
+    return callback
+
+
+def _drain_progress_queue(q: Any, reporter: _ProgressReporter) -> None:
+    while True:
+        try:
+            item = q.get(timeout=0.2)
+        except Empty:
+            continue
+        except (EOFError, OSError):
+            break
+        if item is None:
+            while True:
+                try:
+                    pending = q.get_nowait()
+                except Empty:
+                    break
+                except (EOFError, OSError):
+                    break
+                if pending is not None:
+                    index, current = pending
+                    reporter.update(index, current)
+            break
+        index, current = item
+        reporter.update(index, current)
+
+
+def _run_parallel_jobs(worker: Callable[[Any], Dict[str, Any]],
+                       tasks: List[Any], paths: List[Path], workers: int,
+                       progress: Optional[_ProgressReporter]):
+    """Ejecuta tareas en paralelo en orden y devuelve (path, result)."""
+    mp_ctx = multiprocessing.get_context("spawn")
+    if progress is not None and progress.enabled:
+        progress_queue = mp_ctx.Queue()
+        drain = threading.Thread(
+            target=_drain_progress_queue,
+            args=(progress_queue, progress),
+            daemon=True,
+        )
+        drain.start()
+        try:
+            with ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=mp_ctx,
+                initializer=_init_worker_progress,
+                initargs=(progress_queue,),
+            ) as executor:
+                for index, result in enumerate(executor.map(worker, tasks)):
+                    progress.file_done(index)
+                    yield paths[index], result
+        finally:
+            try:
+                progress_queue.put_nowait(None)
+            except Exception:
+                pass
+            drain.join(timeout=3.0)
+            try:
+                progress_queue.close()
+            except Exception:
+                pass
+        return
+
+    with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as executor:
+        for index, result in enumerate(executor.map(worker, tasks)):
+            yield paths[index], result
+
+
+def _analyze_detectar_capture(
+    path_str: str, smsc_mode: str, check_format: bool,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+) -> Dict[str, Any]:
     path = Path(path_str)
     if check_format:
         fmt_error = common.capture_format_error(path)
@@ -1686,7 +1945,7 @@ def _analyze_detectar_capture(path_str: str, smsc_mode: str,
     }
     file_detector = SMSAnomalyDetector(smsc_mode=smsc_mode)
     try:
-        for p_id, item in iter_pcap_stream(str(path)):
+        for p_id, item in iter_pcap_stream(str(path), progress_callback):
             if isinstance(item, dict):
                 res = file_detector.analyze_smpp_message(item, p_id)
             else:
@@ -1705,27 +1964,41 @@ def _analyze_detectar_capture(path_str: str, smsc_mode: str,
     return {"status": "ok", "record": file_record}
 
 
-def _detectar_worker(task: Tuple[str, str, bool]) -> Dict[str, Any]:
-    path_str, smsc_mode, check_format = task
-    return _analyze_detectar_capture(path_str, smsc_mode, check_format)
+def _detectar_worker(task: Tuple[int, str, str, bool]) -> Dict[str, Any]:
+    index, path_str, smsc_mode, check_format = task
+    progress_cb = None
+    if _WORKER_PROGRESS_QUEUE is not None:
+        progress_cb = _worker_progress_callback(index)
+    return _analyze_detectar_capture(
+        path_str, smsc_mode, check_format, progress_cb)
 
 
-def _iter_detectar_results(paths: List[Path], smsc_mode: str,
-                           is_folder_scan: bool,
-                           jobs: int) -> Iterator[Tuple[Path, Dict[str, Any]]]:
+def _iter_detectar_results(
+    paths: List[Path], smsc_mode: str, is_folder_scan: bool, jobs: int,
+    progress: Optional[_ProgressReporter] = None,
+) -> Iterator[Tuple[Path, Dict[str, Any]]]:
     if is_folder_scan and len(paths) > 1 and jobs > 1:
         workers = min(jobs, len(paths), os.cpu_count() or 1)
-        tasks = [(str(p), smsc_mode, True) for p in paths]
-        with ProcessPoolExecutor(max_workers=workers) as executor:
-            for path, result in zip(paths, executor.map(_detectar_worker, tasks)):
-                yield path, result
-    else:
-        for path in paths:
-            yield path, _analyze_detectar_capture(str(path), smsc_mode, is_folder_scan)
+        tasks = [(i, str(p), smsc_mode, True) for i, p in enumerate(paths)]
+        yield from _run_parallel_jobs(
+            _detectar_worker, tasks, paths, workers, progress)
+        return
+    for index, path in enumerate(paths):
+        if progress is not None:
+            progress.set_active(index)
+        callback = None
+        if progress is not None and progress.enabled:
+            callback = lambda current, _total, idx=index: progress.update(idx, current)
+        yield path, _analyze_detectar_capture(
+            str(path), smsc_mode, is_folder_scan, callback)
+        if progress is not None:
+            progress.file_done(index)
 
 
-def _analyze_extraer_capture(path_str: str, smsc_mode: str,
-                             check_format: bool) -> Dict[str, Any]:
+def _analyze_extraer_capture(
+    path_str: str, smsc_mode: str, check_format: bool,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+) -> Dict[str, Any]:
     path = Path(path_str)
     if check_format:
         fmt_error = common.capture_format_error(path)
@@ -1736,7 +2009,7 @@ def _analyze_extraer_capture(path_str: str, smsc_mode: str,
     parse_errors: List[Dict[str, str]] = []
     analyzed_count = 0
     try:
-        for p_name, item in iter_pcap_stream(str(path)):
+        for p_name, item in iter_pcap_stream(str(path), progress_callback):
             if isinstance(item, dict):
                 res = extractor.detector.analyze_smpp_message(item, p_name)
             else:
@@ -1761,23 +2034,35 @@ def _analyze_extraer_capture(path_str: str, smsc_mode: str,
     return {"status": "ok", "record": file_record}
 
 
-def _extraer_worker(task: Tuple[str, str, bool]) -> Dict[str, Any]:
-    path_str, smsc_mode, check_format = task
-    return _analyze_extraer_capture(path_str, smsc_mode, check_format)
+def _extraer_worker(task: Tuple[int, str, str, bool]) -> Dict[str, Any]:
+    index, path_str, smsc_mode, check_format = task
+    progress_cb = None
+    if _WORKER_PROGRESS_QUEUE is not None:
+        progress_cb = _worker_progress_callback(index)
+    return _analyze_extraer_capture(
+        path_str, smsc_mode, check_format, progress_cb)
 
 
-def _iter_extraer_results(paths: List[Path], smsc_mode: str,
-                          is_folder_scan: bool,
-                          jobs: int) -> Iterator[Tuple[Path, Dict[str, Any]]]:
+def _iter_extraer_results(
+    paths: List[Path], smsc_mode: str, is_folder_scan: bool, jobs: int,
+    progress: Optional[_ProgressReporter] = None,
+) -> Iterator[Tuple[Path, Dict[str, Any]]]:
     if is_folder_scan and len(paths) > 1 and jobs > 1:
         workers = min(jobs, len(paths), os.cpu_count() or 1)
-        tasks = [(str(p), smsc_mode, True) for p in paths]
-        with ProcessPoolExecutor(max_workers=workers) as executor:
-            for path, result in zip(paths, executor.map(_extraer_worker, tasks)):
-                yield path, result
-    else:
-        for path in paths:
-            yield path, _analyze_extraer_capture(str(path), smsc_mode, is_folder_scan)
+        tasks = [(i, str(p), smsc_mode, True) for i, p in enumerate(paths)]
+        yield from _run_parallel_jobs(
+            _extraer_worker, tasks, paths, workers, progress)
+        return
+    for index, path in enumerate(paths):
+        if progress is not None:
+            progress.set_active(index)
+        callback = None
+        if progress is not None and progress.enabled:
+            callback = lambda current, _total, idx=index: progress.update(idx, current)
+        yield path, _analyze_extraer_capture(
+            str(path), smsc_mode, is_folder_scan, callback)
+        if progress is not None:
+            progress.file_done(index)
 
 
 def _cli_detectar(args: argparse.Namespace) -> int:
@@ -1858,6 +2143,11 @@ def _cli_detectar(args: argparse.Namespace) -> int:
             print(f"{pal.dim('Archivo:')} {single_file}")
         print()
 
+    jobs = getattr(args, "jobs", 1)
+    sequential_progress = not (is_folder_scan and len(paths) > 1 and jobs > 1)
+    progress = _ProgressReporter(
+        paths, _progress_enabled(args), sequential=sequential_progress)
+
     file_records: List[Dict[str, Any]] = []
     global_errors: List[Dict[str, str]] = []
     files_analyzed = 0
@@ -1866,38 +2156,43 @@ def _cli_detectar(args: argparse.Namespace) -> int:
     total_anomalies = 0
     shown_files = 0
 
-    for path, result in _iter_detectar_results(
-            paths, args.smsc, is_folder_scan, getattr(args, "jobs", 1)):
-        if result.get("status") == "error":
-            global_errors.append({"file": result["file"], "error": result["error"]})
-            if out_mode == common.OUTPUT_TEXT:
-                print(f"{pal.red('[!]')} {path}: {result['error']}", file=sys.stderr)
-            continue
-        file_record = result["record"]
-        files_analyzed += 1
-        total_pdus_analyzed += file_record["pdus_analyzed"]
-        if file_record["anomalies"]:
-            files_with_findings += 1
-            total_anomalies += len(file_record["anomalies"])
-
-        has_content = bool(file_record["anomalies"] or file_record["errors"])
-        if out_mode == common.OUTPUT_JSON and has_content:
-            file_records.append(file_record)
-        if out_mode == common.OUTPUT_TEXT and has_content:
-            shown_files += 1
-            summary = file_record["summary"]
-            print(f"{pal.cyan(path.name)} {pal.dim('—')} {file_record['pdus_analyzed']} PDUs, {summary['total']} anomalías")
-            for parse_err in file_record["errors"]:
-                print(f"  {pal.dim('[-]')} {parse_err['packet']}: Error de parseo - {parse_err['error']}")
+    try:
+        for path, result in _iter_detectar_results(
+                paths, args.smsc, is_folder_scan, jobs, progress):
+            if result.get("status") == "error":
+                global_errors.append({"file": result["file"], "error": result["error"]})
+                if out_mode == common.OUTPUT_TEXT:
+                    with progress.paused():
+                        print(f"{pal.red('[!]')} {path}: {result['error']}", file=sys.stderr)
+                continue
+            file_record = result["record"]
+            files_analyzed += 1
+            total_pdus_analyzed += file_record["pdus_analyzed"]
             if file_record["anomalies"]:
-                for entry in file_record["anomalies"]:
-                    print(
-                        f"  {pal.red('[!]')} {entry['packet']} -> {entry['vector']}: "
-                        f"{entry['details']}"
-                    )
-            elif not file_record["errors"]:
-                print(f"  {pal.green('✓')} Sin anomalías")
-            print()
+                files_with_findings += 1
+                total_anomalies += len(file_record["anomalies"])
+
+            has_content = bool(file_record["anomalies"] or file_record["errors"])
+            if out_mode == common.OUTPUT_JSON and has_content:
+                file_records.append(file_record)
+            if out_mode == common.OUTPUT_TEXT and has_content:
+                with progress.paused():
+                    shown_files += 1
+                    summary = file_record["summary"]
+                    print(f"{pal.cyan(path.name)} {pal.dim('—')} {file_record['pdus_analyzed']} PDUs, {summary['total']} anomalías")
+                    for parse_err in file_record["errors"]:
+                        print(f"  {pal.dim('[-]')} {parse_err['packet']}: Error de parseo - {parse_err['error']}")
+                    if file_record["anomalies"]:
+                        for entry in file_record["anomalies"]:
+                            print(
+                                f"  {pal.red('[!]')} {entry['packet']} -> {entry['vector']}: "
+                                f"{entry['details']}"
+                            )
+                    elif not file_record["errors"]:
+                        print(f"  {pal.green('✓')} Sin anomalías")
+                    print()
+    finally:
+        progress.finish()
 
     if out_mode == common.OUTPUT_TEXT and shown_files == 0:
         print(pal.green("✓ Sin anomalías"))
@@ -2010,6 +2305,11 @@ def _cli_extraer(args: argparse.Namespace) -> int:
         else:
             print(f"{pal.dim('[*]')} Archivo analizado: {single_file}\n")
 
+    jobs = getattr(args, "jobs", 1)
+    sequential_progress = not (is_folder_scan and len(paths) > 1 and jobs > 1)
+    progress = _ProgressReporter(
+        paths, _progress_enabled(args), sequential=sequential_progress)
+
     file_records: List[Dict[str, Any]] = []
     global_errors: List[Dict[str, str]] = []
     files_analyzed = 0
@@ -2019,36 +2319,41 @@ def _cli_extraer(args: argparse.Namespace) -> int:
     total_corr = 0
     shown_files = 0
 
-    for path, result in _iter_extraer_results(
-            paths, args.smsc, is_folder_scan, getattr(args, "jobs", 1)):
-        if result.get("status") == "error":
-            global_errors.append({"file": result["file"], "error": result["error"]})
-            if out_mode == common.OUTPUT_TEXT:
-                print(f"{pal.red('[!]')} {path}: {result['error']}", file=sys.stderr)
-            continue
-        file_record = result["record"]
-        items = file_record["items"]
-        corr = file_record["correlation"]
-        parse_errors = file_record["errors"]
-        analyzed_count = file_record["pdus_analyzed"]
-        files_analyzed += 1
-        total_pdus_analyzed += analyzed_count
-        total_items += len(items)
-        total_corr += len(corr)
-        if items or corr:
-            files_with_findings += 1
-        has_content = bool(items or corr or parse_errors)
-        if out_mode == common.OUTPUT_JSON and has_content:
-            file_records.append(file_record)
+    try:
+        for path, result in _iter_extraer_results(
+                paths, args.smsc, is_folder_scan, jobs, progress):
+            if result.get("status") == "error":
+                global_errors.append({"file": result["file"], "error": result["error"]})
+                if out_mode == common.OUTPUT_TEXT:
+                    with progress.paused():
+                        print(f"{pal.red('[!]')} {path}: {result['error']}", file=sys.stderr)
+                continue
+            file_record = result["record"]
+            items = file_record["items"]
+            corr = file_record["correlation"]
+            parse_errors = file_record["errors"]
+            analyzed_count = file_record["pdus_analyzed"]
+            files_analyzed += 1
+            total_pdus_analyzed += analyzed_count
+            total_items += len(items)
+            total_corr += len(corr)
+            if items or corr:
+                files_with_findings += 1
+            has_content = bool(items or corr or parse_errors)
+            if out_mode == common.OUTPUT_JSON and has_content:
+                file_records.append(file_record)
 
-        if out_mode == common.OUTPUT_TEXT and has_content:
-            shown_files += 1
-            print(f"{pal.cyan(path.name)} {pal.dim('—')} {analyzed_count} PDUs, {len(items)} items con hallazgos")
-            for parse_err in parse_errors:
-                print(f"  {pal.dim('[-]')} {parse_err['packet']}: Error - {parse_err['error']}")
-            for info in items:
-                _print_extracted_item(info, pal)
-            _print_correlation_stext(corr, pal)
+            if out_mode == common.OUTPUT_TEXT and has_content:
+                with progress.paused():
+                    shown_files += 1
+                    print(f"{pal.cyan(path.name)} {pal.dim('—')} {analyzed_count} PDUs, {len(items)} items con hallazgos")
+                    for parse_err in parse_errors:
+                        print(f"  {pal.dim('[-]')} {parse_err['packet']}: Error - {parse_err['error']}")
+                    for info in items:
+                        _print_extracted_item(info, pal)
+                    _print_correlation_stext(corr, pal)
+    finally:
+        progress.finish()
 
     if out_mode == common.OUTPUT_TEXT and shown_files == 0:
         print(pal.green("Sin hallazgos que extraer."))
@@ -2179,6 +2484,13 @@ def _positive_jobs(value: str) -> int:
     return jobs
 
 
+def _progress_enabled(args: argparse.Namespace) -> bool:
+    value = getattr(args, "progress", None)
+    if value is None:
+        return bool(getattr(sys.stderr, "isatty", lambda: False)())
+    return bool(value)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sms_anomaly_detector.py",
@@ -2197,8 +2509,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             "  - Si no se pasa --json ni --no-json y la terminal es interactiva, se\n"
             "    muestra un menú con flechas (JSON preseleccionado, Enter confirma).\n"
             "    En pipes/tests no se pregunta y se usa texto.\n"
-            "  - En carpetas con varios archivos se analizan en paralelo (--jobs 4 por\n"
+            "  - En carpetas con varios archivos se analizan en paralelo (--jobs 2 por\n"
             "    defecto; --jobs 1 fuerza el modo secuencial).\n"
+            "  - El progreso (archivo/porcentaje) se muestra en stderr solo si la\n"
+            "    terminal es interactiva; --progress lo fuerza y --no-progress lo\n"
+            "    oculta. Nunca se escribe en stdout, así que no rompe la salida JSON.\n"
             "  - Códigos de salida: 0 sin anomalías, 2 con anomalías, 1 error.\n"
             "    En validar: 0 correcto, 1 fallos, 2 falta el DOCX."
         ),
@@ -2214,8 +2529,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             "Ejemplos:\n"
             "  python scripts/sms_anomaly_detector.py detectar\n"
             "  python scripts/sms_anomaly_detector.py detectar --dir capturas --json\n"
-            "  python scripts/sms_anomaly_detector.py detectar --dir capturas --jobs 4\n"
+            "  python scripts/sms_anomaly_detector.py detectar --dir capturas --jobs 2\n"
             "  python scripts/sms_anomaly_detector.py detectar --pdu \"0041...\" --smsc auto\n\n"
+            "Notas:\n"
+            "  - El progreso (archivo/porcentaje) se muestra en stderr solo si la\n"
+            "    terminal es interactiva; --progress lo fuerza y --no-progress lo oculta.\n\n"
             "Códigos de salida: 0 sin anomalías, 2 con anomalías, 1 error."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2228,8 +2546,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_det.add_argument("--pdu", "-p", help="Cadena PDU hexadecimal individual")
     p_det.add_argument("--smsc", choices=["auto", "yes", "no"], default="auto",
                        help="Modo de prefijo SMSC: auto (por defecto), yes o no")
-    p_det.add_argument("--jobs", "-j", type=_positive_jobs, default=4, metavar="N",
-                       help="Archivos a analizar en paralelo (por defecto 4; 1 = secuencial)")
+    p_det.add_argument("--jobs", "-j", type=_positive_jobs, default=2, metavar="N",
+                       help="Archivos a analizar en paralelo (por defecto 2; 1 = secuencial)")
+    prog_det = p_det.add_mutually_exclusive_group()
+    prog_det.add_argument("--progress", dest="progress", action="store_true",
+                          help="Mostrar el progreso en stderr aunque no sea una terminal interactiva")
+    prog_det.add_argument("--no-progress", dest="progress", action="store_false",
+                          help="Ocultar la línea de progreso")
+    p_det.set_defaults(progress=None)
     common.add_output_format_args(p_det)
     p_det.set_defaults(handler=_cli_detectar)
 
@@ -2241,8 +2565,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             "Ejemplos:\n"
             "  python scripts/sms_anomaly_detector.py extraer\n"
             "  python scripts/sms_anomaly_detector.py extraer --dir capturas --json\n"
-            "  python scripts/sms_anomaly_detector.py extraer --dir capturas --jobs 4\n"
+            "  python scripts/sms_anomaly_detector.py extraer --dir capturas --jobs 2\n"
             "  python scripts/sms_anomaly_detector.py extraer --pdu \"0041...\" --smsc auto\n\n"
+            "Notas:\n"
+            "  - El progreso (archivo/porcentaje) se muestra en stderr solo si la\n"
+            "    terminal es interactiva; --progress lo fuerza y --no-progress lo oculta.\n\n"
             "Códigos de salida: 0 sin hallazgos, 2 con hallazgos, 1 error."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2255,8 +2582,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ext.add_argument("--pdu", "-p", help="PDU hexadecimal individual (opcional)")
     p_ext.add_argument("--smsc", choices=["auto", "yes", "no"], default="auto",
                        help="Modo de prefijo SMSC para --pdu: auto (por defecto), yes o no")
-    p_ext.add_argument("--jobs", "-j", type=_positive_jobs, default=4, metavar="N",
-                       help="Archivos a analizar en paralelo (por defecto 4; 1 = secuencial)")
+    p_ext.add_argument("--jobs", "-j", type=_positive_jobs, default=2, metavar="N",
+                       help="Archivos a analizar en paralelo (por defecto 2; 1 = secuencial)")
+    prog_ext = p_ext.add_mutually_exclusive_group()
+    prog_ext.add_argument("--progress", dest="progress", action="store_true",
+                          help="Mostrar el progreso en stderr aunque no sea una terminal interactiva")
+    prog_ext.add_argument("--no-progress", dest="progress", action="store_false",
+                          help="Ocultar la línea de progreso")
+    p_ext.set_defaults(progress=None)
     common.add_output_format_args(p_ext)
     p_ext.set_defaults(handler=_cli_extraer)
 
