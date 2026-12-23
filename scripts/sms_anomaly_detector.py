@@ -1712,16 +1712,13 @@ class SMSAnomalyDetector:
         # Anomalías de longitud: C2 y C4
         if mti in (0, 1):
             if extra_bytes:
-                sender_name = (sender or "").strip().lower()
-                benign_service_sender = sender_name in {"whatsapp", "facebook", "instagram", "t-bank", "tbank", "bigo"}
-                if not benign_service_sender:
-                    expected = self._expected_ud_bytes(dcs, udl)
-                    _add_anomaly(
-                        anomalies,
-                        "C2 · Inconsistencia UDL (bytes sobrantes tras TP-UD)",
-                        f"UDL declara {udl} ({expected} bytes esperados), pero "
-                        f"existen bytes sobrantes ({len(extra_bytes)}): "
-                        f"0x{extra_bytes.hex()} ('{_escape_bytes(extra_bytes)}').")
+                expected = self._expected_ud_bytes(dcs, udl)
+                _add_anomaly(
+                    anomalies,
+                    "C2 · Inconsistencia UDL (bytes sobrantes tras TP-UD)",
+                    f"UDL declara {udl} ({expected} bytes esperados), pero "
+                    f"existen bytes sobrantes ({len(extra_bytes)}): "
+                    f"0x{extra_bytes.hex()} ('{_escape_bytes(extra_bytes)}').")
         else:
             if has_udl:
                 expected = self._expected_ud_bytes(dcs, udl)
