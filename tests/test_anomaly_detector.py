@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Suite de regresión del detector, extractor y validador SMS.
+"""Suite de regresión del detector y extractor SMS.
 
 Ejecutar:
     python tests/test_anomaly_detector.py
@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -26,8 +26,6 @@ if str(SCRIPTS) not in sys.path:
 import sms_cli_common as common  # noqa: E402
 import sms_anomaly_detector as sms  # noqa: E402
 
-CAPTURE = ROOT / "capturas" / "captura_anomalias_sms.pcap"
-IMELODY_CAPTURE = ROOT / "capturas" / "captura_imelody_v4.pcap"
 TOOL = SCRIPTS / "sms_anomaly_detector.py"
 SCTS = bytes.fromhex("62215121436580")
 DT = bytes.fromhex("62215121446580")
@@ -123,10 +121,16 @@ def build_classic_pcap(packets: list[bytes], linktype: int = 1,
     return bytes(out)
 
 
+GSMTAP_HDR = bytes.fromhex("02040100000000000000000103000000")
+
+
+def make_gsmtap_packet(tpdu: bytes) -> bytes:
+    return eth_ipv4_udp(GSMTAP_HDR + tpdu)
+
+
 def first_classic_packet() -> bytes:
-    data = CAPTURE.read_bytes()
-    incl_len = struct.unpack("<I", data[24 + 8:24 + 12])[0]
-    return data[24 + 16:24 + 16 + incl_len]
+    ud = bytes.fromhex("060804112f0101") + b"hi"
+    return make_gsmtap_packet(make_deliver(udh=True, ud=ud, udl=len(ud)))
 
 
 def eth_ipv4_udp(payload: bytes, dst_port: int = 4729) -> bytes:
@@ -143,45 +147,7 @@ def eth_ipv4_tcp(payload: bytes, dst_port: int = 2775) -> bytes:
     return b"\x00" * 6 + b"\x11" * 6 + b"\x08\x00" + ip
 
 
-class TestAnnexAPDUs(unittest.TestCase):
-    def test_all_29_pdus_parse(self):
-        cases = sms.parse_annex_a(sms.extract_paragraphs(sms.DEFAULT_DOCX))
-        self.assertEqual(len(cases), 29)
-        for idx, (label, pdu, _stated) in enumerate(cases, 1):
-            detector = sms.SMSAnomalyDetector()
-            res = detector.analyze_pdu_hex(" ".join(pdu), f"annex-{idx}")
-            self.assertNotIn("error", res, f"{label}: {res.get('error')}")
-            self.assertIn(res.get("type"), ("SMS-SUBMIT", "SMS-DELIVER", "SMS-STATUS-REPORT"), label)
-
-    def test_validate_pdus_script(self):
-        proc = subprocess.run([sys.executable, str(TOOL), "validar"], capture_output=True, text=True,
-                              encoding="utf-8", errors="replace")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-
-
 class TestDetectorFixes(unittest.TestCase):
-    def test_capture_unified_rules(self):
-        detector = sms.SMSAnomalyDetector()
-        items = sms.parse_pcap_stream(str(CAPTURE))
-        self.assertEqual(len(items), 5)
-        results = [detector.analyze_pdu_bytes(item, pname) for pname, item in items]
-        for res in results:
-            self.assertNotIn("error", res)
-            for a in res["anomalies"]:
-                self.assertTrue(a["vector"].startswith(("V1", "V4", "A1", "C2")), a)
-        corr = detector.finalize_correlation()
-        self.assertEqual(corr, [])
-        self.assertTrue(any("V1" in a["vector"] for a in results[0]["anomalies"]))
-        self.assertFalse(any("V2" in a["vector"] for a in results[1]["anomalies"]))
-        self.assertEqual(results[1]["anomalies"], [])
-        self.assertEqual(results[2]["anomalies"], [])
-        self.assertEqual(results[3]["user_data_hex"],
-                         "03260100454e443a494d454c4f4459414243")
-        self.assertTrue(any("V4" in a["vector"] for a in results[3]["anomalies"]))
-        self.assertTrue(any("C2" in a["vector"] for a in results[3]["anomalies"]))
-        self.assertEqual(results[3]["extra_bytes"], b"D")
-        self.assertTrue(any("A1" in a["vector"] for a in results[4]["anomalies"]))
-
     def test_dcs_08_is_ucs2(self):
         cls = sms.classify_dcs(0x08)
         self.assertEqual(cls["codec"], "ucs2")
@@ -281,10 +247,15 @@ class TestDetectorFixes(unittest.TestCase):
         for bad in ("ZZ", "00", "0000", "000200", "0", "00GG41"):
             res = sms.SMSAnomalyDetector().analyze_pdu_hex(bad)
             self.assertIn("error", res, bad)
-        proc = subprocess.run([sys.executable, str(TOOL), "detectar", "--pdu", "ZZ"],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace")
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("Error", proc.stdout + proc.stderr)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "bad.json"
+            proc = subprocess.run(
+                [sys.executable, str(TOOL), "extraer", "--pdu", "ZZ",
+                 "--output", str(out)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(proc.stdout, "")
+            self.assertTrue(json.loads(out.read_text(encoding="utf-8"))["errors"])
 
     def test_gsmtap_port_restriction(self):
         hdr = bytes.fromhex("02040100000000000000000103000000")
@@ -309,10 +280,10 @@ class TestDetectorFixes(unittest.TestCase):
             items = sms.parse_pcap_stream(str(p))
         self.assertEqual(len(items), 1)
         self.assertIn("GSMTAP", items[0][0])
-        self.assertTrue(bytes(items[0][1]).startswith(bytes.fromhex("0041000b")))
+        self.assertTrue(bytes(items[0][1]).startswith(bytes.fromhex("00400b")))
 
 
-def _build_map_mt_forward_sm_pcap(tpdu: bytes) -> bytes:
+def _build_map_mt_forward_sm_pcap(tpdu: bytes, direct_tpdu: bool = False) -> bytes:
     def tlv(tag, val):
         l = len(val)
         if l < 128:
@@ -326,7 +297,7 @@ def _build_map_mt_forward_sm_pcap(tpdu: bytes) -> bytes:
     rpdu = bytes([0x01, 0x00, 0x01, 0x00, 0x00, len(tpdu)]) + tpdu
     imsi = tlv(0x80, bytes.fromhex("368010010393456F"))
     oa = tlv(0x84, bytes.fromhex("912143658709"))
-    sm_rp_ui = tlv(0x04, rpdu)
+    sm_rp_ui = tlv(0x04, tpdu if direct_tpdu else rpdu)
     arg = tlv(0x30, imsi + oa + sm_rp_ui)
     invoke = tlv(0xA1, tlv(0x02, b"\x01") + tlv(0x02, bytes([44])) + arg)
     components = tlv(0x6C, invoke)
@@ -364,6 +335,38 @@ def _build_map_mt_forward_sm_pcap(tpdu: bytes) -> bytes:
     return build_classic_pcap([frame])
 
 
+def _sctp_data_chunk(flags: int, tsn: int, stream_seq: int, ppid: int,
+                     user_data: bytes) -> bytes:
+    chunk_val = struct.pack(">IHHI", tsn, 1, stream_seq, ppid) + user_data
+    chunk = bytes([0, flags]) + struct.pack(">H", 4 + len(chunk_val)) + chunk_val
+    chunk += b"\x00" * ((4 - (len(chunk) % 4)) % 4)
+    return chunk
+
+
+def _ipv4_sctp_frame(sctp: bytes) -> bytes:
+    ip_hdr = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(sctp), 0, 0, 64, 132, 0,
+                         bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2]))
+    ssum = sum(struct.unpack(">" + "H" * (len(ip_hdr) // 2), ip_hdr))
+    while ssum >> 16:
+        ssum = (ssum & 0xFFFF) + (ssum >> 16)
+    csum = (~ssum) & 0xFFFF
+    ip_hdr = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(sctp), 0, 0, 64, 132, csum,
+                         bytes([10, 0, 0, 1]), bytes([10, 0, 0, 2]))
+    return bytes.fromhex("00112233445566778899aabb0800") + ip_hdr + sctp
+
+
+def _build_sgsap_tlv_payload(tpdu: bytes, standard: bool = True) -> bytes:
+    rpdu = bytes([0x01, 0x00, 0x01, 0x00, 0x00, len(tpdu)]) + tpdu
+    dtap = bytes([0x09, 0x01, len(rpdu)]) + rpdu
+    if standard:
+        # TS 29.118 / Autram: mensaje = tipo + IEI + longitud(1) + valor
+        imsi_ie = bytes([0x01, 0x04, 0x08, 0x99, 0x00, 0x01, 0x00])
+        nas_ie = bytes([0x16, len(dtap)]) + dtap
+        return bytes([0x07]) + imsi_ie + nas_ie
+    ie = bytes([0x16]) + struct.pack(">H", len(dtap)) + dtap
+    return bytes([0x07, 0x00, 0x00, len(ie)]) + ie
+
+
 def _build_sgsap_dtap_pcap(tpdu: bytes) -> bytes:
     rpdu = bytes([0x01, 0x00, 0x01, 0x00, 0x00, len(tpdu)]) + tpdu
     dtap = bytes([0x09, 0x01, len(rpdu)]) + rpdu
@@ -386,15 +389,25 @@ def _build_sgsap_dtap_pcap(tpdu: bytes) -> bytes:
 
 
 class TestPCAPParsers(unittest.TestCase):
+    def _synthetic_pcap(self, td, name="sintetica.pcap", packets=None):
+        packets = packets or [
+            first_classic_packet(),
+            make_gsmtap_packet(make_deliver(pid=0x40)),
+        ]
+        path = Path(td) / name
+        path.write_bytes(build_classic_pcap(packets))
+        return path
+
     def test_iter_pcap_stream_es_incremental_y_compatible(self):
-        stream = sms.iter_pcap_stream(str(CAPTURE))
-        self.assertTrue(hasattr(stream, "__next__"))
-        items = list(stream)
-        self.assertEqual(len(items), 5)
-        self.assertEqual(items, sms.parse_pcap_stream(str(CAPTURE)))
-        # También funciona con PCAPNG
-        pkt = first_classic_packet()
         with tempfile.TemporaryDirectory() as td:
+            path = self._synthetic_pcap(td)
+            stream = sms.iter_pcap_stream(str(path))
+            self.assertTrue(hasattr(stream, "__next__"))
+            items = list(stream)
+            self.assertEqual(len(items), 2)
+            self.assertEqual(items, sms.parse_pcap_stream(str(path)))
+            # También funciona con PCAPNG
+            pkt = first_classic_packet()
             p = Path(td) / "stream.pcapng"
             p.write_bytes(build_pcapng(1, pkt, ">"))
             items_ng = list(sms.iter_pcap_stream(str(p)))
@@ -403,10 +416,12 @@ class TestPCAPParsers(unittest.TestCase):
 
     def test_iter_pcap_stream_reporta_progreso(self):
         events = []
-        items = list(sms.iter_pcap_stream(
-            str(CAPTURE), lambda current, total: events.append((current, total))))
-        self.assertEqual(len(items), 5)
-        size = CAPTURE.stat().st_size
+        with tempfile.TemporaryDirectory() as td:
+            path = self._synthetic_pcap(td)
+            items = list(sms.iter_pcap_stream(
+                str(path), lambda current, total: events.append((current, total))))
+            size = path.stat().st_size
+        self.assertEqual(len(items), 2)
         self.assertTrue(events)
         self.assertEqual(events[0], (0, size))
         self.assertEqual(events[-1], (size, size))
@@ -457,16 +472,17 @@ class TestPCAPParsers(unittest.TestCase):
             self.assertTrue(stream.getvalue().endswith("\r\x1b[2K"))
 
     def test_capture_classic_and_nanoseconds(self):
-        items = sms.parse_pcap_stream(str(CAPTURE))
-        self.assertEqual(len(items), 5)
-        data = bytearray(CAPTURE.read_bytes())
-        data[0:4] = b"\x4d\x3c\xb2\xa1"
         with tempfile.TemporaryDirectory() as td:
+            path = self._synthetic_pcap(td)
+            items = sms.parse_pcap_stream(str(path))
+            data = bytearray(path.read_bytes())
+            data[0:4] = b"\x4d\x3c\xb2\xa1"
             p = Path(td) / "nano.pcap"
             p.write_bytes(bytes(data))
             items_nano = sms.parse_pcap_stream(str(p))
-            self.assertEqual(len(items_nano), 5)
-            self.assertEqual(items_nano[0][1], items[0][1])
+        self.assertEqual(len(items), 2)
+        self.assertEqual(len(items_nano), 2)
+        self.assertEqual(items_nano[0][1], items[0][1])
 
     def test_pcapng_little_and_big_endian_and_epb_offset(self):
         pkt = first_classic_packet()
@@ -479,7 +495,7 @@ class TestPCAPParsers(unittest.TestCase):
                 self.assertEqual(len(items), 1, endian)
                 name, item = items[0]
                 self.assertIn("GSMTAP", name)
-                self.assertTrue(bytes(item).startswith(bytes.fromhex("0041000b914306103254f6")))
+                self.assertTrue(bytes(item).startswith(bytes.fromhex("00400b914306103254f6")))
 
     def test_pcapng_idb_linux_sll(self):
         raw_eth = first_classic_packet()
@@ -489,8 +505,8 @@ class TestPCAPParsers(unittest.TestCase):
             p = Path(td) / "sll.pcapng"
             p.write_bytes(build_pcapng(113, sll, "<"))
             items = sms.parse_pcap_stream(str(p))
-            self.assertEqual(len(items), 1)
-            self.assertTrue(bytes(items[0][1]).startswith(bytes.fromhex("0041000b")))
+        self.assertEqual(len(items), 1)
+        self.assertTrue(bytes(items[0][1]).startswith(bytes.fromhex("00400b")))
 
     def test_smpp_multiple_frames_and_analysis(self):
         f1 = make_smpp_submit(esm_class=0x40, short_message=bytes.fromhex("060804112f0101") + b"hi")
@@ -505,11 +521,11 @@ class TestPCAPParsers(unittest.TestCase):
         parsed = sms.parse_smpp_pdu(f1)
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed["short_message"], bytes.fromhex("060804112f0101") + b"hi")
-        res = sms.SMSAnomalyDetector().analyze_smpp_message(parsed, "smpp1")
+        res = sms.SMSAnomalyDetector().analyze_smpp_message(parsed, "Paquete #1")
         self.assertEqual(res["type"], "SMS-SUBMIT")
         self.assertEqual(res["transport"], "SMPP")
         self.assertTrue(any("V1" in a["vector"] for a in res["anomalies"]))
-        res2 = sms.SMSAnomalyDetector().analyze_smpp_message(sms.parse_smpp_pdu(f2), "smpp2")
+        res2 = sms.SMSAnomalyDetector().analyze_smpp_message(sms.parse_smpp_pdu(f2), "SMPP")
         self.assertEqual(res2["anomalies"], [])
         self.assertIsNone(sms.parse_smpp_pdu(f1[:-2]))
 
@@ -519,33 +535,32 @@ class TestExtractor(unittest.TestCase):
         packed = pack7([ord("H"), ord("i")], bit_offset=2)
         self.assertEqual(sms.decode_gsm7_septets(packed, 2, bit_offset=2), "Hi")
 
-    def test_extractor_capture_output_and_packet4(self):
-        extractor = sms.CovertPayloadExtractor()
-        items = sms.parse_pcap_stream(str(CAPTURE))
-        infos = [extractor.build_info(extractor.detector.analyze_pdu_bytes(item, name), name)
-                 for name, item in items]
-        self.assertEqual(len(infos), 5)
-        self.assertTrue(infos[0]["vector"].startswith("V1"))
-        self.assertTrue(infos[1]["vector"].startswith("Sin anomalía"))
-        self.assertEqual(infos[1]["covert_payload_hex"], "")
-        self.assertTrue(infos[2]["vector"].startswith("Sin anomalía"))
-        self.assertEqual(infos[2]["covert_payload_hex"], "")
-        self.assertTrue(infos[3]["vector"].startswith("V4"))
-        self.assertEqual(infos[3]["covert_payload_hex"], "414243")
-        self.assertEqual(infos[3]["covert_payload_ascii"], "ABC")
-        self.assertTrue(infos[4]["vector"].startswith("A1"))
-        self.assertEqual(infos[4]["covert_payload_hex"], "")
-        self.assertEqual(infos[4]["benign_text"], "")
-
-        proc = subprocess.run([sys.executable, str(TOOL), "extraer"],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("PAYLOAD HEX   : 0x414243", proc.stdout)
-        # Los paquetes sin hallazgos no se listan; A1 usa el mismo bloque
-        self.assertIn("VECTOR CANAL  : A1 · SMS Silencioso / Tipo 0 (TP-PID=0x40)", proc.stdout)
-        self.assertIn("UBICACIÓN     : TP-PID (cabecera TPDU)", proc.stdout)
-        self.assertNotIn("Sin anomalía detectada", proc.stdout)
-        self.assertNotIn("0xN/A", proc.stdout)
+    def test_extractor_pcap_sintetico_y_sin_packet(self):
+        pkt = make_gsmtap_packet(make_deliver(pid=0x40))
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "a1.pcap"
+            p.write_bytes(build_classic_pcap([pkt]))
+            out = Path(td) / "extraer.json"
+            proc = subprocess.run(
+                [sys.executable, str(TOOL), "extraer", "--dir", td,
+                 "--output", str(out)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            data = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(data["schema_version"], "2.0")
+        self.assertNotIn("mode", data)
+        self.assertEqual(data["summary"]["items"], 1)
+        item = data["files"][0]["items"][0]
+        self.assertNotIn("packet", item)
+        self.assertEqual(item["frame_number"], 1)
+        self.assertEqual(item["protocol"], "GSMTAP")
+        self.assertEqual(item["transport"], "UDP/4729")
+        self.assertEqual(set(item["parse_validation"]),
+                         {"exact_length", "expected_bytes", "actual_bytes"})
+        self.assertTrue(item["analysis"]["primary_vector"].startswith("A1"))
+        self.assertEqual(item["analysis"]["location"], "TP-PID (cabecera TPDU)")
+        self.assertNotIn("[", item["anomalies"][0]["details"])
 
     def test_extractor_v4_iei_0c_ucs2_and_status_report(self):
         extractor = sms.CovertPayloadExtractor()
@@ -553,66 +568,54 @@ class TestExtractor(unittest.TestCase):
         udh_0c = bytes([2 + len(ied), 0x0C, len(ied)]) + ied
         info = extractor.extract_from_pdu(
             make_deliver(udh=True, ud=udh_0c + b"ok", udl=len(udh_0c) + 2), "v4")
-        self.assertEqual(info["vector"], "V4 · Melodious Sound (Padding tras END:IMELODY)")
-        self.assertEqual(info["location"], "IEI 0x0C (UDH)")
-        self.assertEqual(info["benign_text"], "END:IMELODY")
-        self.assertEqual(info["covert_payload_hex"], "58595A")
+        self.assertEqual(info["analysis"]["primary_vector"], "V4 · Melodious Sound (Padding tras END:IMELODY)")
+        self.assertEqual(info["analysis"]["location"], "IEI 0x0C (UDH)")
+        self.assertEqual(info["analysis"]["decoded_text"], "END:IMELODY")
+        self.assertEqual(info["analysis"]["covert_payload_hex"], "58595A")
         ucs2 = "hola".encode("utf-16-be")
         info_u = extractor.extract_from_pdu(
             make_submit(dcs=0x08, ud=ucs2, udl=len(ucs2)), "ucs2")
-        self.assertEqual(info_u["benign_text"], "hola")
+        self.assertEqual(info_u["analysis"]["decoded_text"], "hola")
         # STATUS-REPORT con campos opcionales y UDH V1
         ud = bytes.fromhex("060804112f0101") + b"hi"
         optional = bytes([0x00, 0x04, len(ud)]) + ud
         sr = make_status_report(pi=0x07, optional=optional, udh=True)
         info_sr = extractor.extract_from_pdu(sr, "sr")
         self.assertNotEqual(info_sr.get("type"), "DESCONOCIDO")
-        self.assertTrue(info_sr["vector"].startswith("V1"))
-        self.assertEqual(info_sr["covert_payload_hex"], "112F")
-
-    def test_imelody_capture_v4(self):
-        items = sms.parse_pcap_stream(str(IMELODY_CAPTURE))
-        self.assertEqual(len(items), 4)
-        extractor = sms.CovertPayloadExtractor()
-        infos = [extractor.build_info(extractor.detector.analyze_pdu_bytes(item, name), name)
-                 for name, item in items]
-        payloads = [info["covert_payload_hex"] for info in infos
-                    if info["vector"].startswith("V4")]
-        self.assertEqual(len(payloads), 3)
-        self.assertIn("464C41477B694D656C6F64795F457866696C74726174696F6E5F323032367D", payloads)
-        self.assertIn("DEADBEEFCAFEBABEDEAD", payloads)
-        self.assertIn("454D535F5345435245545F44415441", payloads)
-        # Todos los V4 usan el mismo vector y muestran su ubicación y texto visible
-        v4_infos = [info for info in infos if info["vector"].startswith("V4")]
-        self.assertEqual(len(v4_infos), 3)
-        self.assertEqual({info["vector"] for info in v4_infos},
-                         {"V4 · Melodious Sound (Padding tras END:IMELODY)"})
-        for info in v4_infos:
-            self.assertTrue(info["benign_text"].endswith("END:IMELODY"), repr(info["benign_text"]))
-        v4_post = [info for info in v4_infos if info["location"] == "Carga útil post-UDH"]
-        v4_iei = [info for info in v4_infos if info["location"] == "IEI 0x0C (UDH)"]
-        self.assertEqual(len(v4_post), 2)
-        self.assertEqual(len(v4_iei), 1)
-        self.assertNotIn("FLAG{", v4_post[0]["benign_text"])
-        self.assertNotIn("\xde", v4_post[1]["benign_text"].lower())
-        self.assertIn("MELODY:e1f1g1", v4_iei[0]["benign_text"])
-        self.assertNotIn("EMS_SECRET_DATA", v4_iei[0]["benign_text"])
+        self.assertTrue(info_sr["analysis"]["primary_vector"].startswith("V1"))
+        self.assertEqual(info_sr["analysis"]["covert_payload_hex"], "112F")
 
     def test_extractor_separa_payload_oculto_del_texto_visible(self):
-        proc = subprocess.run(
-            [sys.executable, str(TOOL), "extraer", "--file", str(IMELODY_CAPTURE)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("PAYLOAD HEX   : 0xDEADBEEFCAFEBABEDEAD", proc.stdout)
-        self.assertIn("PAYLOAD ASCII : '\\xDE\\xAD\\xBE\\xEF\\xCA\\xFE\\xBA\\xBE\\xDE\\xAD'", proc.stdout)
-        self.assertNotIn("END:IMELODYÞ", proc.stdout)
-        self.assertNotIn("END:IMELODYFLAG{", proc.stdout)
-        # Mismo formato para IEI 0x0C y post-UDH, sin MECANISMO duplicado
-        self.assertIn("UBICACIÓN     : Carga útil post-UDH", proc.stdout)
-        self.assertIn("UBICACIÓN     : IEI 0x0C (UDH)", proc.stdout)
-        self.assertIn("MELODY:e1f1g1", proc.stdout)
-        self.assertNotIn("MECANISMO", proc.stdout)
-        self.assertEqual(proc.stdout.count("TEXTO VISIBLE : "), 3)
+        ud_post = bytes.fromhex("03260100") + b"END:IMELODY" + bytes.fromhex("DEADBEEF")
+        pkt_post = make_gsmtap_packet(
+            make_deliver(udh=True, ud=ud_post, udl=len(ud_post)))
+        ied = b"END:IMELODYXYZ"
+        udh_0c = bytes([2 + len(ied), 0x0C, len(ied)]) + ied
+        ud_iei = udh_0c + b"ok"
+        pkt_iei = make_gsmtap_packet(
+            make_deliver(udh=True, ud=ud_iei, udl=len(ud_iei)))
+        with tempfile.TemporaryDirectory() as td:
+            cap = Path(td) / "imelody.pcap"
+            cap.write_bytes(build_classic_pcap([pkt_post, pkt_iei]))
+            out = Path(td) / "imelody.json"
+            proc = subprocess.run(
+                [sys.executable, str(TOOL), "extraer", "--file", str(cap),
+                 "--output", str(out)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            data = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(Path(data["file"]).resolve(), cap.resolve())
+        items = [it for f in data["files"] for it in f["items"]]
+        self.assertEqual(len(items), 2)
+        hexes = [it["analysis"]["covert_payload_hex"] for it in items]
+        self.assertIn("DEADBEEF", hexes)
+        self.assertIn("58595A", hexes)
+        for it in items:
+            self.assertTrue(it["analysis"]["primary_vector"].startswith("V4"))
+            self.assertEqual(it["analysis"]["decoded_text"], "END:IMELODY")
+        locations = {it["analysis"]["location"] for it in items}
+        self.assertEqual(locations, {"Carga útil post-UDH", "IEI 0x0C (UDH)"})
 
     def test_extractor_pcapng(self):
         pkt = first_classic_packet()
@@ -623,203 +626,210 @@ class TestExtractor(unittest.TestCase):
             self.assertEqual(len(items), 1)
             ex = sms.CovertPayloadExtractor()
             info = ex.build_info(ex.detector.analyze_pdu_bytes(items[0][1], items[0][0]), items[0][0])
-            self.assertTrue(info["vector"].startswith("V1"))
+            self.assertTrue(info["analysis"]["primary_vector"].startswith("V1"))
 
 
 class TestCLI(unittest.TestCase):
     def _run(self, *args, cwd=None):
         return subprocess.run(
             [sys.executable, str(TOOL), *args],
-            cwd=str(cwd) if cwd else None,
+            cwd=str(cwd) if cwd else str(ROOT),
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
 
-    def test_detector_capture_summary(self):
-        # --file se conserva como alias obsoleto de un único archivo
-        proc = self._run("detectar", "--file", str(CAPTURE))
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertNotIn("V5", proc.stdout)
-        self.assertNotIn("V3", proc.stdout)
-        self.assertNotIn("V6", proc.stdout)
-        self.assertIn("Archivos con hallazgos: 1", proc.stdout)
-        self.assertNotIn("riesgo", proc.stdout.lower())
-        self.assertNotIn("ALTO", proc.stdout)
-        self.assertNotIn("CRÍTICO", proc.stdout)
-        self.assertNotIn("MEDIO", proc.stdout)
-
-    def test_detector_dir_text(self):
-        proc = self._run("detectar", "--dir", str(ROOT / "capturas"))
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("captura_anomalias_sms.pcap", proc.stdout)
-        self.assertIn("captura_imelody_v4.pcap", proc.stdout)
-        self.assertIn("Archivos analizados: 2", proc.stdout)
-
-    def test_detector_dir_json(self):
-        proc = self._run("detectar", "--dir", str(ROOT / "capturas"), "--json")
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(data["tool"], "sms_anomaly_detector")
-        self.assertEqual(data["mode"], "detectar")
-        self.assertEqual(data["summary"]["files"], 2)
-        self.assertEqual(data["summary"]["pdus_analyzed"], 9)
-        self.assertEqual(data["summary"]["files_with_findings"], 2)
-        self.assertEqual(data["summary"]["anomalies_total"], 7)
-        self.assertNotIn("medium", data["summary"])
-        self.assertNotIn("high_critical", data["summary"])
-        self.assertEqual(data["errors"], [])
-        names = [Path(f["path"]).name for f in data["files"]]
-        self.assertEqual(names, ["captura_anomalias_sms.pcap", "captura_imelody_v4.pcap"])
-        first = data["files"][0]
-        self.assertEqual(first["pdus_analyzed"], 5)
-        self.assertEqual(first["summary"], {"total": 4})
-        vectors = [a["vector"] for a in first["anomalies"]]
-        self.assertTrue(any(v.startswith("V1") for v in vectors))
-        self.assertFalse(any(v.startswith("V2") for v in vectors))
-        self.assertTrue(any(v.startswith("V4") for v in vectors))
-        self.assertTrue(any(v.startswith("C2") for v in vectors))
-        self.assertTrue(any(v.startswith("A1") for v in vectors))
-        anomaly = first["anomalies"][0]
-        for key in ("packet", "vector", "details", "type", "pid", "dcs"):
-            self.assertIn(key, anomaly)
-        self.assertNotIn("risk", anomaly)
-
-    def test_detector_default_dir_from_other_cwd(self):
+    def _run_saved(self, *args, cwd=None):
         with tempfile.TemporaryDirectory() as td:
-            proc = self._run("detectar", "--json", cwd=td)
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(Path(data["directory"]).resolve(), (ROOT / "capturas").resolve())
-        self.assertEqual(data["summary"]["files"], 2)
+            out = Path(td) / "out.json"
+            proc = self._run(*args, "--output", str(out), cwd=cwd)
+            data = (json.loads(out.read_text(encoding="utf-8"))
+                    if out.exists() else None)
+            return proc, data
 
-    def test_detector_single_file_json(self):
-        proc = self._run("detectar", "--file", str(CAPTURE), "--json")
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(len(data["files"]), 1)
-        self.assertEqual(Path(data["file"]).resolve(), CAPTURE.resolve())
-        self.assertEqual(data["summary"]["anomalies_total"], 4)
-        self.assertNotIn("high_critical", data["summary"])
-        self.assertNotIn("medium", data["summary"])
-
-    def test_detector_pdu_json(self):
-        pdu = "0041000B914306103254F6000019060804112F0101EDB27B1E569741E432082EAF97C561"
-        proc = self._run("detectar", "--pdu", pdu, "--json")
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(data["mode"], "detectar")
-        self.assertEqual(data["pdu"], pdu)
-        self.assertTrue(any(a["vector"].startswith("V1") for a in data["anomalies"]))
-        self.assertEqual(data["summary"]["total"], 1)
-
-    def test_detector_pdu_invalida_json_rc1(self):
-        proc = self._run("detectar", "--pdu", "ZZ", "--json")
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertTrue(data["errors"])
-        self.assertEqual(proc.stderr, "")
+    def _folder_with_packets(self, td):
+        ud = bytes.fromhex("060804112f0101") + b"hi"
+        p1 = make_gsmtap_packet(make_deliver(udh=True, ud=ud, udl=len(ud)))
+        p2 = make_gsmtap_packet(make_deliver(pid=0x40))
+        (Path(td) / "a.pcap").write_bytes(build_classic_pcap([p1]))
+        (Path(td) / "b.pcap").write_bytes(build_classic_pcap([p2]))
 
     def test_extraer_dir_json(self):
-        proc = self._run("extraer", "--dir", str(ROOT / "capturas"), "--json")
+        with tempfile.TemporaryDirectory() as td:
+            self._folder_with_packets(td)
+            proc, data = self._run_saved("extraer", "--dir", td)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(data["mode"], "extraer")
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(data["schema_version"], "2.0")
+        self.assertNotIn("mode", data)
         self.assertEqual(data["summary"]["files"], 2)
-        self.assertGreater(data["summary"]["items"], 0)
+        self.assertEqual(data["summary"]["files_with_findings"], 2)
+        self.assertEqual(data["summary"]["items"], 2)
         self.assertEqual(data["errors"], [])
+        self.assertNotIn("filter", data)
+        self.assertNotIn("filter", data["metadata"])
         items = [item for f in data["files"] for item in f["items"]]
-        hexes = [item["covert_payload_hex"] for item in items]
-        self.assertIn("414243", hexes)
+        vectors = [item["analysis"]["primary_vector"] for item in items]
+        self.assertTrue(any(v.startswith("V1") for v in vectors))
+        self.assertTrue(any(v.startswith("A1") for v in vectors))
         for item in items:
-            self.assertTrue(
-                item.get("anomalies") or item.get("covert_payload_hex"),
-                item,
-            )
-            self.assertIn("location", item)
-            self.assertTrue(item["location"])
+            self.assertNotIn("packet", item)
+            self.assertEqual(set(item["parse_validation"]),
+                             {"exact_length", "expected_bytes", "actual_bytes"})
+            self.assertIn("frame_number", item)
+            self.assertIn("protocol", item)
+            self.assertIn("transport", item)
+
+    def test_extraer_pdu_json_limpio(self):
+        pdu = make_deliver(pid=0x40).hex()
+        proc, data = self._run_saved("extraer", "--pdu", pdu)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(data["pdu"], pdu)
+        self.assertEqual(data["summary"]["pdus_analyzed"], 1)
+        item = data["items"][0]
+        self.assertIsNone(item["frame_number"])
+        self.assertEqual(item["protocol"], "PDU")
+        self.assertEqual(item["transport"], "CLI")
+        self.assertNotIn("packet", item)
+        self.assertEqual(item["analysis"]["location"], "TP-PID (cabecera TPDU)")
+        self.assertEqual(data["metadata"], {"smsc_mode": "auto"})
+
+    def test_extraer_pdu_invalida_json_rc1(self):
+        proc, data = self._run_saved("extraer", "--pdu", "ZZ")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(data["items"], [])
+        self.assertEqual(len(data["errors"]), 1)
+        self.assertIsInstance(data["errors"][0], str)
+        self.assertNotIn("packet", data)
 
     def test_extraer_pdu_limpia_sin_items(self):
-        # PDU limpia (sin UDH ni iMelody): no debe aparecer como item extraído
         limpia = "0001000B914306103254F600000441424344"
-        proc = self._run("extraer", "--pdu", limpia, "--json")
+        proc, data = self._run_saved("extraer", "--pdu", limpia)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
+        self.assertEqual(proc.stdout, "")
         self.assertEqual(data["items"], [])
         self.assertEqual(data["summary"]["items"], 0)
         self.assertEqual(data["summary"]["pdus_analyzed"], 1)
-        text_proc = self._run("extraer", "--pdu", limpia)
-        self.assertEqual(text_proc.returncode, 0, text_proc.stdout + text_proc.stderr)
-        self.assertIn("Sin hallazgos que extraer", text_proc.stdout)
-        self.assertNotIn("PAYLOAD HEX", text_proc.stdout)
+        self.assertNotIn("PAYLOAD HEX", proc.stdout)
 
-    def test_validar_json(self):
-        proc = self._run("validar", "--json")
+    def test_extraer_file_obsoleto(self):
+        with tempfile.TemporaryDirectory() as td:
+            cap = Path(td) / "cap.pcap"
+            cap.write_bytes(build_classic_pcap([first_classic_packet()]))
+            out = Path(td) / "single.json"
+            proc = subprocess.run(
+                [sys.executable, str(TOOL), "extraer", "--file", str(cap),
+                 "--output", str(out)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            data = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(Path(data["file"]).resolve(), cap.resolve())
+        self.assertIsNone(data["directory"])
+        self.assertEqual(data["summary"]["items"], 1)
+        self.assertEqual(len(data["files"][0]["items"]), 1)
+
+    def test_extraer_solo_ruido_sin_errores(self):
+        noise = eth_ipv4_udp(b"x" * 40, dst_port=53)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ruido.pcap"
+            p.write_bytes(build_classic_pcap([noise]))
+            proc, data = self._run_saved("extraer", "--dir", td)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(data["mode"], "validar")
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["cases"], 29)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(data["summary"], {
+            "files": 1, "files_with_findings": 0, "pdus_analyzed": 0,
+            "items": 0, "correlated_anomalies": 0,
+            "packets_read": 1, "sms_candidates": 0,
+        })
         self.assertEqual(data["errors"], [])
 
     def test_dir_inexistente_vacia_y_pcap_invalido_rc1(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
-            missing = self._run("detectar", "--dir", str(td_path / "no_existe"))
+            missing, missing_data = self._run_saved(
+                "extraer", "--dir", str(td_path / "no_existe"))
             self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
-            empty = self._run("detectar", "--dir", str(td_path), "--json")
+            self.assertEqual(missing.stdout, "")
+            self.assertIsNone(missing_data)
+            self.assertIn("No existe la carpeta de capturas", missing.stderr)
+            empty, empty_data = self._run_saved("extraer", "--dir", str(td_path))
             self.assertEqual(empty.returncode, 1, empty.stdout + empty.stderr)
-            self.assertTrue(json.loads(empty.stdout)["errors"])
+            self.assertEqual(empty.stdout, "")
+            self.assertIsNone(empty_data)
+            self.assertIn("No se encontraron archivos", empty.stderr)
             (td_path / "roto.pcap").write_bytes(b"no es un pcap")
-            broken = self._run("detectar", "--dir", str(td_path), "--json")
+            broken, data = self._run_saved("extraer", "--dir", str(td_path))
             self.assertEqual(broken.returncode, 1, broken.stdout + broken.stderr)
-            data = json.loads(broken.stdout)
+            self.assertEqual(broken.stdout, "")
             self.assertTrue(any("formato" in e["error"] for e in data["errors"]))
+            for err in data["errors"]:
+                self.assertNotIn("packet", err)
 
-    def test_menu_flechas_y_defaults(self):
-        self.assertEqual(
-            common.choose_output_mode(
-                interactive=True,
-                key_reader=iter(["enter"]).__next__,
-                stream=io.StringIO(),
-            ),
-            common.OUTPUT_JSON,
-        )
-        self.assertEqual(
-            common.choose_output_mode(
-                interactive=True,
-                key_reader=iter(["down", "enter"]).__next__,
-                stream=io.StringIO(),
-            ),
-            common.OUTPUT_TEXT,
-        )
-        self.assertEqual(
-            common.choose_output_mode(
-                interactive=True,
-                key_reader=iter(["up", "enter"]).__next__,
-                stream=io.StringIO(),
-            ),
-            common.OUTPUT_TEXT,
-        )
-        self.assertEqual(
-            common.choose_output_mode(
-                interactive=True,
-                key_reader=iter(["esc"]).__next__,
-                stream=io.StringIO(),
-            ),
-            common.OUTPUT_TEXT,
-        )
-        self.assertEqual(
-            common.determine_output_mode(SimpleNamespace(output_format="json"), interactive=False),
-            common.OUTPUT_JSON,
-        )
-        self.assertEqual(
-            common.determine_output_mode(SimpleNamespace(output_format="text"), interactive=True),
-            common.OUTPUT_TEXT,
-        )
-        self.assertEqual(
-            common.determine_output_mode(SimpleNamespace(output_format=None), interactive=False),
-            common.OUTPUT_TEXT,
-        )
+    def test_extraer_single_file_inexistente_rc1(self):
+        proc, data = self._run_saved("extraer", "--file", "no_existe.pcap")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertIsNone(data)
+        self.assertIn("No existe el archivo", proc.stderr)
 
+    def test_extraer_jobs_y_progreso(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._folder_with_packets(td)
+            out_seq = Path(td) / "seq.json"
+            out_par = Path(td) / "par.json"
+            pseq = self._run("extraer", "--dir", td, "--jobs", "1",
+                             "--no-progress", "--output", str(out_seq))
+            ppar = self._run("extraer", "--dir", td, "--jobs", "2",
+                             "--no-progress", "--output", str(out_par))
+            self.assertEqual(pseq.returncode, 0, pseq.stdout + pseq.stderr)
+            self.assertEqual(ppar.returncode, 0, ppar.stdout + ppar.stderr)
+            self.assertEqual(pseq.stdout, "")
+            self.assertEqual(ppar.stdout, "")
+            self.assertEqual(
+                json.loads(out_seq.read_text(encoding="utf-8")),
+                json.loads(out_par.read_text(encoding="utf-8")))
+            out_prog = Path(td) / "prog.json"
+            prog = self._run("extraer", "--dir", td, "--jobs", "2",
+                             "--progress", "--output", str(out_prog))
+            self.assertEqual(prog.returncode, 0, prog.stdout + prog.stderr)
+            self.assertEqual(prog.stdout, "")
+            self.assertIn("Progreso", prog.stderr)
+
+    def test_salida_siempre_json_en_archivo(self):
+        pdu = make_deliver(pid=0x40).hex()
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "v.json"
+            proc = self._run("extraer", "--pdu", pdu, "--output", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["schema_version"], "2.0")
+            self.assertNotIn("mode", payload)
+        help_proc = self._run("extraer", "--help")
+        self.assertEqual(help_proc.returncode, 0, help_proc.stdout + help_proc.stderr)
+        flag_json = "--" + "json"
+        flag_no_json = "--no-" + "json"
+        self.assertNotIn(flag_json, help_proc.stdout)
+        self.assertNotIn(flag_no_json, help_proc.stdout)
+        rejected = self._run("extraer", flag_json)
+        self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+        root_help = self._run("--help")
+        self.assertEqual(root_help.returncode, 0, root_help.stdout + root_help.stderr)
+        for removed in ("detectar", "validar", "autotest"):
+            self.assertNotIn(removed, root_help.stdout)
+            bad = self._run(removed)
+            self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+
+    def test_carpeta_inexistente_sin_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            missing = str(Path(td) / "no_existe")
+            out = Path(td) / "extraer.json"
+            proc = self._run("extraer", "--dir", missing, "--output", str(out))
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            self.assertFalse(out.exists())
+            self.assertIn("No existe la carpeta de capturas", proc.stderr)
 
 
 def analyze(pdu: bytes) -> dict:
@@ -1007,38 +1017,26 @@ class TestDiscardedDoNotAlert(unittest.TestCase):
         self.assertNotIn("error", res)
         self.assertEqual(res.get("anomalies"), [])
 
-    def test_captura_sin_alertas_a_c_en_paquetes_1_a_3(self):
-        det = sms.SMSAnomalyDetector()
-        results = det.analyze_file(str(CAPTURE))
-        by_name = dict(results)
-        for pkt in ("Paquete #1 [GSMTAP UDP/4729]", "Paquete #2 [GSMTAP UDP/4729]",
-                    "Paquete #3 [GSMTAP UDP/4729]"):
-            self.assertFalse(
-                [a for a in by_name[pkt].get("anomalies", [])
-                 if a["vector"].startswith(("A", "C"))], pkt)
-
     def test_v4_sin_sobrantes_no_alerta(self):
         # UDH iMelody + texto con footer, sin bytes extra tras TP-UD
         ud = b"\x03\x26\x01\x00" + b"END:IMELODY"
         res = analyze(make_deliver(pid=0, dcs=0x04, ud=ud, udh=True, udl=len(ud)))
         self.assertEqual(res.get("anomalies"), [])
-        det = sms.SMSAnomalyDetector()
-        for _name, res in det.analyze_file(str(IMELODY_CAPTURE)):
-            self.assertNotIn("error", res)
-            self.assertFalse(
-                [a for a in res.get("anomalies", [])
-                 if a["vector"].startswith(("A", "C"))])
 
     def test_vectores_descartados_no_aparecen(self):
-        det = sms.SMSAnomalyDetector()
-        for cap in (CAPTURE, IMELODY_CAPTURE):
-            for _name, res in det.analyze_file(str(cap)):
-                for vector in vectors(res):
-                    self.assertFalse(
-                        vector.startswith(("V3", "V5", "V6", "A4", "A5", "A6",
-                                           "A9", "A10", "B", "C1", "C3")),
-                        vector)
-
+        pdus = [
+            make_deliver(udh=True, ud=bytes.fromhex("060804112f0101") + b"hi", udl=8),
+            make_deliver(pid=0x40),
+            make_deliver(pid=0x41),
+            make_deliver(pid=0x7D),
+            make_submit(dcs=0x08, ud="hola".encode("utf-16-be"), udl=8),
+        ]
+        for pdu in pdus:
+            for vector in vectors(analyze(pdu)):
+                self.assertFalse(
+                    vector.startswith(("V2", "V3", "V5", "V6", "A4", "A5", "A6",
+                                       "A9", "A10", "B", "C1", "C3")),
+                    vector)
 
     def test_sctp_m3ua_map_mt_forward_sm_extracts_tpdu(self):
         tpdu = bytes.fromhex("400b914306103254f60004622151214365800b060804112f0101686f6c61")
@@ -1052,6 +1050,17 @@ class TestDiscardedDoNotAlert(unittest.TestCase):
             res = sms.SMSAnomalyDetector().analyze_pdu_bytes(payload, name)
             self.assertNotIn("error", res)
             self.assertTrue(any("V1" in a["vector"] for a in res.get("anomalies", [])))
+
+    def test_map_sm_rp_ui_direct_tpdu_extracts_tpdu(self):
+        tpdu = bytes.fromhex("040481214340005250828163806904e8329bfd")
+        # TPDU SMS-DELIVER directo en sm-RP-UI, sin envoltorio RP-DATA
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "map_direct.pcap"
+            p.write_bytes(_build_map_mt_forward_sm_pcap(tpdu, direct_tpdu=True))
+            items = list(sms.iter_pcap_stream(str(p)))
+        self.assertEqual(len(items), 1)
+        self.assertIn("MAP/mt-forwardSM", items[0][0])
+        self.assertEqual(items[0][1], tpdu)
 
     def test_sgsap_nas_dtap_extracts_tpdu(self):
         tpdu = bytes.fromhex("400b914306103254f60004622151214365800b060804112f0101686f6c61")
@@ -1067,6 +1076,37 @@ class TestDiscardedDoNotAlert(unittest.TestCase):
             self.assertTrue(any("V1" in a["vector"] for a in res.get("anomalies", [])))
             self.assertEqual(stats.get("packets_read"), 1)
             self.assertEqual(stats.get("sms_candidates"), 1)
+
+    def test_sgsap_ts29118_tlv_format_extracts_tpdu(self):
+        tpdu = bytes.fromhex("400b914306103254f60004622151214365800b060804112f0101686f6c61")
+        sgsap = _build_sgsap_tlv_payload(tpdu, standard=True)
+        sctp = struct.pack(">HHII", 29118, 29118, 0, 0) + _sctp_data_chunk(
+            0x03, 1, 0, 0, sgsap)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sgsap_std.pcap"
+            p.write_bytes(build_classic_pcap([_ipv4_sctp_frame(sctp)]))
+            items = sms.parse_pcap_stream(str(p))
+        self.assertEqual(len(items), 1)
+        self.assertIn("SGsAP", items[0][0])
+        self.assertEqual(items[0][1], tpdu)
+
+    def test_sctp_fragment_reassembly_extracts_tpdu(self):
+        tpdu = bytes.fromhex("400b914306103254f60004622151214365800b060804112f0101686f6c61")
+        sgsap = _build_sgsap_tlv_payload(tpdu, standard=True)
+        cut = len(sgsap) // 2
+        sctp1 = struct.pack(">HHII", 29118, 29118, 0, 0) + _sctp_data_chunk(
+            0x02, 10, 0, 0, sgsap[:cut])
+        sctp2 = struct.pack(">HHII", 29118, 29118, 0, 0) + _sctp_data_chunk(
+            0x01, 11, 0, 0, sgsap[cut:])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "frag.pcap"
+            p.write_bytes(build_classic_pcap([
+                _ipv4_sctp_frame(sctp1), _ipv4_sctp_frame(sctp2)]))
+            items = list(sms.iter_pcap_stream(str(p)))
+        self.assertEqual(len(items), 1)
+        self.assertIn("Paquete #2", items[0][0])
+        self.assertIn("SGsAP", items[0][0])
+        self.assertEqual(items[0][1], tpdu)
 
     def test_sccp_xudt_ludt_extract_sms(self):
         # Construye TCAP/MAP mt-forwardSM mínimo (como en el fixture MAP) y lo envuelve en SCCP XUDT/LUDT.
@@ -1130,198 +1170,226 @@ class TestDiscardedDoNotAlert(unittest.TestCase):
         self.assertEqual(items2[0][1], tpdu)
 
 
-class TestCaptureAndCLI(unittest.TestCase):
-    def test_captura_reglas_unificadas(self):
-        det = sms.SMSAnomalyDetector()
-        results = det.analyze_file(str(CAPTURE))
-        self.assertEqual(len(results), 5)
-        by_name = dict(results)
-        for name, res in results:
-            self.assertNotIn("error", res, name)
-
-        p4 = by_name["Paquete #4 [GSMTAP UDP/4729]"]
-        p4_vectors = [a["vector"] for a in p4["anomalies"]]
-        self.assertEqual(len(p4_vectors), 2)
-        self.assertTrue(any(v.startswith("C2") for v in p4_vectors))
-        self.assertTrue(any(v.startswith("V4") for v in p4_vectors))
-        self.assertEqual(p4["extra_bytes"], b"D")
-
-        p5 = by_name["Paquete #5 [GSMTAP UDP/4729]"]
-        self.assertEqual(len(p5["anomalies"]), 1)
-        self.assertIn("A1", p5["anomalies"][0]["vector"])
-
-        total = sum(len(res.get("anomalies", [])) for _, res in results)
-        self.assertEqual(total, 5)
-
+class TestPlanFeatures(unittest.TestCase):
     def _run(self, *args, cwd=None):
         return subprocess.run(
             [sys.executable, str(TOOL), *args],
             cwd=str(cwd) if cwd else str(ROOT),
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace")
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
 
-    def test_cli_detectar_captura(self):
-        # --file se conserva como alias obsoleto de un único archivo
-        proc = self._run("detectar", "--file", str(CAPTURE))
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("A1", proc.stdout)
-        self.assertIn("C2", proc.stdout)
-        self.assertIn("Anomalías totales registradas: 5", proc.stdout)
-
-    def test_cli_detectar_dir_text(self):
-        proc = self._run("detectar", "--dir", str(ROOT / "capturas"))
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("captura_anomalias_sms.pcap", proc.stdout)
-        self.assertIn("captura_imelody_v4.pcap", proc.stdout)
-        self.assertIn("Anomalías totales registradas: 8", proc.stdout)
-        self.assertIn("Archivos analizados: 2", proc.stdout)
-        self.assertNotIn("riesgo", proc.stdout.lower())
-        self.assertNotIn("MEDIO", proc.stdout)
-        self.assertNotIn("ALTO", proc.stdout)
-        self.assertNotIn("principal", proc.stdout.lower())
-        self.assertNotIn("complementario", proc.stdout.lower())
-        self.assertIn("Archivos con hallazgos: 2", proc.stdout)
-
-    def test_cli_detectar_dir_json(self):
-        proc = self._run("detectar", "--dir", str(ROOT / "capturas"), "--json")
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(data["tool"], "sms_anomaly_detector")
-        self.assertEqual(data["mode"], "detectar")
-        self.assertEqual(data["summary"], {
-            "files": 2, "files_with_findings": 2, "pdus_analyzed": 9,
-            "anomalies_total": 8,
-        })
-        self.assertEqual(data["errors"], [])
-        for f in data["files"]:
-            for a in f["anomalies"]:
-                self.assertNotIn("risk", a)
-        self.assertEqual(len(data["files"]), 2)
-        vectors = [a["vector"] for f in data["files"] for a in f["anomalies"]]
-        self.assertTrue(any(v.startswith("A1") for v in vectors))
-        self.assertTrue(any(v.startswith("C2") for v in vectors))
-        self.assertTrue(any(v.startswith("V4") for v in vectors))
-
-    def test_cli_default_dir_desde_otro_cwd(self):
+    def _run_saved(self, *args, cwd=None):
         with tempfile.TemporaryDirectory() as td:
-            proc = self._run("detectar", "--json", cwd=td)
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(
-            Path(data["directory"]).resolve(), (ROOT / "capturas").resolve())
-        self.assertEqual(data["summary"]["files"], 2)
+            out = Path(td) / "out.json"
+            proc = self._run(*args, "--output", str(out), cwd=cwd)
+            data = (json.loads(out.read_text(encoding="utf-8"))
+                    if out.exists() else None)
+            return proc, data
 
-    def test_cli_pdu_json(self):
+    def test_only_filter_y_metadatos_parseo_pdu(self):
         pdu = make_deliver(pid=0x40).hex()
-        proc = self._run("detectar", "--pdu", pdu, "--json")
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(data["pdu"], pdu)
-        self.assertTrue(any(a["vector"].startswith("A1") for a in data["anomalies"]))
-        self.assertEqual(data["summary"]["total"], 1)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "a1.json"
+            proc = self._run(
+                "extraer", "--pdu", pdu, "--only", "A1",
+                "--no-progress", "--output", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            self.assertEqual(proc.stderr, "")
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(data["filter"], ["A1"])
+            self.assertEqual(data["metadata"], {"smsc_mode": "auto"})
+            self.assertEqual(data["summary"], {
+                "files": 0, "files_with_findings": 0, "pdus_analyzed": 1,
+                "items": 1, "correlated_anomalies": 0})
+            item = data["items"][0]
+            self.assertNotIn("packet", item)
+            self.assertEqual(set(item["parse_validation"]),
+                             {"exact_length", "expected_bytes", "actual_bytes"})
+            self.assertEqual(item["parse_validation"]["expected_bytes"],
+                             item["parse_validation"]["actual_bytes"])
+            self.assertEqual(item["analysis"]["location"], "TP-PID (cabecera TPDU)")
 
-    def test_cli_jobs_paralelo_y_secuencial_equivalentes(self):
-        proc_seq = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "1", "--json")
-        proc_par = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "4", "--json")
-        self.assertEqual(proc_seq.returncode, 2, proc_seq.stdout + proc_seq.stderr)
-        self.assertEqual(proc_par.returncode, 2, proc_par.stdout + proc_par.stderr)
-        self.assertEqual(json.loads(proc_seq.stdout), json.loads(proc_par.stdout))
-        text_seq = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "1")
-        text_par = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "4")
-        self.assertEqual(text_seq.returncode, text_par.returncode)
-        self.assertEqual(text_seq.stdout, text_par.stdout)
+            none_path = Path(td) / "none.json"
+            proc2 = self._run(
+                "extraer", "--pdu", pdu, "--only", "V4",
+                "--no-progress", "--output", str(none_path))
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertEqual(proc2.stdout, "")
+            data2 = json.loads(none_path.read_text(encoding="utf-8"))
+            self.assertEqual(data2["summary"]["pdus_analyzed"], 1)
+            self.assertEqual(data2["summary"]["items"], 0)
+            self.assertEqual(data2["items"], [])
+            self.assertEqual(data2["filter"], ["V4"])
 
-    def test_cli_progreso_por_stderr_sin_romper_json(self):
-        proc = self._run("detectar", "--dir", str(ROOT / "capturas"),
-                         "--json", "--progress", "--jobs", "2")
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(data["summary"]["anomalies_total"], 7)
-        self.assertIn("Progreso", proc.stderr)
-        quiet = self._run("detectar", "--dir", str(ROOT / "capturas"),
-                          "--json", "--no-progress", "--jobs", "2")
-        self.assertEqual(quiet.returncode, 2, quiet.stdout + quiet.stderr)
-        json.loads(quiet.stdout)
-        self.assertEqual(quiet.stderr, "")
-        ext = self._run("extraer", "--dir", str(ROOT / "capturas"),
-                        "--json", "--progress", "--jobs", "1")
-        self.assertEqual(ext.returncode, 0, ext.stdout + ext.stderr)
-        self.assertEqual(json.loads(ext.stdout)["summary"]["items"], 7)
-        self.assertIn("Progreso", ext.stderr)
+    def test_json_autoguardado_por_timestamp(self):
+        pdu = make_deliver(pid=0x40).hex()
+        with tempfile.TemporaryDirectory() as td:
+            proc = self._run(
+                "extraer", "--pdu", pdu, "--no-progress", cwd=td)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            self.assertEqual(proc.stderr, "")
+            files = list((Path(td) / "results").glob("sms_extraer_*.json"))
+            self.assertEqual(len(files), 1, files)
+            self.assertRegex(
+                files[0].name, r"^sms_extraer_\d{8}_\d{6}(_\d+)?\.json$")
+            data = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertEqual(data["items"][0]["analysis"]["primary_vector"].split(" ")[0], "A1")
+            proc2 = self._run(
+                "extraer", "--pdu", pdu, "--no-progress", cwd=td)
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertEqual(proc2.stdout, "")
+            files2 = list((Path(td) / "results").glob("sms_extraer_*.json"))
+            self.assertEqual(len(files2), 2)
 
-    def test_cli_extraer_jobs_y_ayuda(self):
-        proc = self._run("extraer", "--dir", str(ROOT / "capturas"), "--jobs", "2", "--json")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(data["summary"]["files_with_findings"], 2)
-        self.assertEqual(data["summary"]["items"], 7)
-        for cmd in ("detectar", "extraer"):
-            help_proc = self._run(cmd, "--help")
-            self.assertEqual(help_proc.returncode, 0, help_proc.stdout + help_proc.stderr)
-            self.assertIn("--jobs", help_proc.stdout)
-            self.assertIn("--progress", help_proc.stdout)
-            self.assertIn("--no-progress", help_proc.stdout)
-        bad = self._run("detectar", "--dir", str(ROOT / "capturas"), "--jobs", "0")
+    def test_extraer_parse_validation_y_only(self):
+        extractor = sms.CovertPayloadExtractor()
+        ied = b"END:IMELODYXYZ"
+        udh_0c = bytes([2 + len(ied), 0x0C, len(ied)]) + ied
+        raw = make_deliver(udh=True, ud=udh_0c + b"ok", udl=len(udh_0c) + 2)
+        info = extractor.extract_from_pdu(raw, "Paquete #4 [GSMTAP UDP/4729]")
+        pv = info["parse_validation"]
+        self.assertEqual(set(pv), {"exact_length", "expected_bytes", "actual_bytes"})
+        self.assertNotIn("packet", info)
+        self.assertEqual(info["frame_number"], 4)
+        self.assertEqual(info["protocol"], "GSMTAP")
+        self.assertEqual(info["transport"], "UDP/4729")
+        self.assertEqual(info["analysis"]["location"], "IEI 0x0C (UDH)")
+        self.assertEqual(info["tpdu"]["message_type"], "SMS-DELIVER")
+
+        pdu = raw.hex()
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "v4.json"
+            proc = self._run(
+                "extraer", "--pdu", pdu, "--only", "V4",
+                "--no-progress", "--output", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(data["summary"]["items"], 1)
+            self.assertTrue(
+                data["items"][0]["analysis"]["primary_vector"].startswith("V4"))
+            self.assertEqual(data["filter"], ["V4"])
+            self.assertNotIn("filter", data["metadata"])
+            out2 = Path(td) / "a1.json"
+            proc2 = self._run(
+                "extraer", "--pdu", pdu, "--only", "A1",
+                "--no-progress", "--output", str(out2))
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertEqual(proc2.stdout, "")
+            self.assertEqual(json.loads(out2.read_text(encoding="utf-8"))["items"], [])
+
+    def test_jobs_auto_filtro_carpeta_y_ayuda(self):
+        self.assertEqual(
+            sms._resolve_jobs("auto", 3),
+            max(1, min(os.cpu_count() or 1, 3, 8)))
+        self.assertEqual(sms._resolve_jobs("auto", 0), 1)
+        self.assertEqual(sms._resolve_jobs(2, 10), 2)
+
+        hdr = GSMTAP_HDR
+        pkt_a1 = eth_ipv4_udp(hdr + make_deliver(pid=0x40))
+        ud_v1 = bytes.fromhex("060804112f0101") + b"hi"
+        pkt_v1 = eth_ipv4_udp(hdr + make_deliver(udh=True, ud=ud_v1, udl=len(ud_v1)))
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            (td_path / "a.pcap").write_bytes(build_classic_pcap([pkt_a1]))
+            (td_path / "b.pcap").write_bytes(build_classic_pcap([pkt_v1]))
+            seq_out = td_path / "seq.json"
+            auto_out = td_path / "auto.json"
+            proc_seq = self._run(
+                "extraer", "--dir", td, "--jobs", "1", "--no-progress",
+                "--output", str(seq_out), cwd=td)
+            proc_auto = self._run(
+                "extraer", "--dir", td, "--jobs", "auto", "--no-progress",
+                "--output", str(auto_out), cwd=td)
+            self.assertEqual(proc_seq.returncode, 0, proc_seq.stdout + proc_seq.stderr)
+            self.assertEqual(proc_auto.returncode, 0, proc_auto.stdout + proc_auto.stderr)
+            self.assertEqual(proc_seq.stdout, "")
+            self.assertEqual(proc_auto.stdout, "")
+            self.assertEqual(
+                json.loads(seq_out.read_text(encoding="utf-8")),
+                json.loads(auto_out.read_text(encoding="utf-8")))
+            only_out = td_path / "only.json"
+            only = self._run(
+                "extraer", "--dir", td, "--only", "A1", "--no-progress",
+                "--output", str(only_out), cwd=td)
+            self.assertEqual(only.returncode, 0, only.stdout + only.stderr)
+            self.assertEqual(only.stdout, "")
+            od = json.loads(only_out.read_text(encoding="utf-8"))
+            self.assertEqual(od["summary"]["files"], 2)
+            self.assertEqual(od["summary"]["pdus_analyzed"], 2)
+            self.assertEqual(od["summary"]["files_with_findings"], 1)
+            self.assertEqual(od["summary"]["items"], 1)
+            self.assertEqual(od["filter"], ["A1"])
+            self.assertEqual(od["metadata"], {"smsc_mode": "auto"})
+            none_out = td_path / "none.json"
+            none = self._run(
+                "extraer", "--dir", td, "--only", "C2", "--no-progress",
+                "--output", str(none_out), cwd=td)
+            self.assertEqual(none.returncode, 0, none.stdout + none.stderr)
+            self.assertEqual(none.stdout, "")
+            nd = json.loads(none_out.read_text(encoding="utf-8"))
+            self.assertEqual(nd["summary"]["pdus_analyzed"], 2)
+            self.assertEqual(nd["summary"]["items"], 0)
+
+        help_proc = self._run("extraer", "--help")
+        self.assertEqual(help_proc.returncode, 0, help_proc.stdout + help_proc.stderr)
+        for flag in ("--jobs", "--only", "--output", "--progress", "--no-progress"):
+            self.assertIn(flag, help_proc.stdout)
+        bad = self._run("extraer", "--jobs", "0")
         self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
 
-    def test_cli_dir_solo_ruido_sin_errores(self):
-        noise = eth_ipv4_udp(b"x" * 40, dst_port=53)
+    def test_protocolo_transporte_estructurado_y_errores(self):
+        detector = sms.SMSAnomalyDetector()
+        extractor = sms.CovertPayloadExtractor()
+        smpp_frame = make_smpp_submit(pid=0x40, short_message=b"hi")
+        parsed = sms.parse_smpp_pdu(smpp_frame)
+        name_smpp = "Paquete #1 [SMPP TCP/2775]"
+        res = detector.analyze_smpp_message(parsed, "Paquete #1")
+        info_smpp = extractor.build_info(res, name_smpp)
+        pv = info_smpp["parse_validation"]
+        self.assertEqual(set(pv), {"exact_length", "expected_bytes", "actual_bytes"})
+        self.assertEqual(info_smpp["frame_number"], 1)
+        self.assertEqual(info_smpp["protocol"], "SMPP")
+        self.assertEqual(info_smpp["transport"], "TCP/2775")
+        self.assertNotIn("packet", info_smpp)
+
+        tpdu = bytes.fromhex("400b914306103254f60004622151214365800b060804112f0101686f6c61")
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "ruido.pcap"
-            p.write_bytes(build_classic_pcap([noise]))
-            proc = self._run("detectar", "--dir", td, "--json")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
-        self.assertEqual(data["summary"], {
-            "files": 1, "files_with_findings": 0,
-            "pdus_analyzed": 0, "anomalies_total": 0,
-            "packets_read": 1, "sms_candidates": 0,
-        })
-        self.assertEqual(data["errors"], [])
+            mp = Path(td) / "map.pcap"
+            mp.write_bytes(_build_map_mt_forward_sm_pcap(tpdu))
+            name, payload = sms.parse_pcap_stream(str(mp))[0]
+            res_map = detector.analyze_pdu_bytes(payload, name)
+            info_map = extractor.build_info(res_map, name)
+            self.assertEqual(info_map["frame_number"], 1)
+            self.assertEqual(info_map["protocol"], "MAP/mt-forwardSM")
+            self.assertTrue(info_map["transport"].startswith("SCTP/"))
+            self.assertEqual(set(info_map["parse_validation"]),
+                             {"exact_length", "expected_bytes", "actual_bytes"})
 
-    def test_cli_dir_vacia_e_inexistente_rc1(self):
-        with tempfile.TemporaryDirectory() as td:
-            empty = self._run("detectar", "--dir", td, "--json")
-            self.assertEqual(empty.returncode, 1, empty.stdout + empty.stderr)
-            self.assertTrue(json.loads(empty.stdout)["errors"])
-            missing = self._run("detectar", "--dir", str(Path(td) / "no_existe"))
-            self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+            sp = Path(td) / "sgsap.pcap"
+            sp.write_bytes(_build_sgsap_dtap_pcap(tpdu))
+            name_s, payload_s = sms.parse_pcap_stream(str(sp))[0]
+            res_s = detector.analyze_pdu_bytes(payload_s, name_s)
+            info_s = extractor.build_info(res_s, name_s)
+            self.assertEqual(info_s["frame_number"], 1)
+            self.assertTrue(info_s["protocol"].startswith("SGsAP"))
+            self.assertTrue(info_s["transport"].startswith("SCTP/"))
 
-    def test_cli_detectar_pdu_a1_rc2(self):
-        pdu = make_deliver(pid=0x40).hex()
-        proc = subprocess.run(
-            [sys.executable, str(TOOL), "detectar", "--pdu", pdu],
-            cwd=str(ROOT), capture_output=True, text=True,
-            encoding="utf-8", errors="replace")
-        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("A1", proc.stdout)
+    def test_locations_pid_a3_a7_a8(self):
+        extractor = sms.CovertPayloadExtractor()
+        for pid in (0x48, 0x7D, 0x7E):
+            with self.subTest(pid=hex(pid)):
+                res = extractor.detector.analyze_pdu_bytes(
+                    make_deliver(pid=pid), "Paquete #2")
+                info = extractor.build_info(res, "Paquete #2 [GSMTAP UDP/4729]")
+                self.assertEqual(info["analysis"]["location"],
+                                 "TP-PID (cabecera TPDU)")
+                self.assertNotIn("packet", info)
+                self.assertIn("Paquete #2", info["anomalies"][0]["details"])
+                self.assertNotIn("[", info["anomalies"][0]["details"])
 
-    def test_cli_detectar_pdu_limpia_rc0(self):
-        pdu = make_deliver(pid=0, dcs=0x04, ud=b"OK", udl=2).hex()
-        proc = subprocess.run(
-            [sys.executable, str(TOOL), "detectar", "--pdu", pdu],
-            cwd=str(ROOT), capture_output=True, text=True,
-            encoding="utf-8", errors="replace")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("No se detectaron anomalías en la PDU", proc.stdout)
-
-    def test_cli_errores_rc1(self):
-        for extra_args in (["--pdu", "ZZ"], ["--file", "no_existe.pcap"]):
-            with self.subTest(args=extra_args):
-                proc = subprocess.run(
-                    [sys.executable, str(TOOL), "detectar", *extra_args],
-                    cwd=str(ROOT), capture_output=True, text=True,
-                    encoding="utf-8", errors="replace")
-                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-
-    def test_cli_autotest(self):
-        proc = subprocess.run(
-            [sys.executable, str(TOOL), "autotest"],
-            cwd=str(ROOT), capture_output=True, text=True,
-            encoding="utf-8", errors="replace")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertNotIn("FAIL", proc.stdout)
-        self.assertGreaterEqual(proc.stdout.count("[OK]"), 7)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

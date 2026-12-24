@@ -1,6 +1,9 @@
 # Sms_fuzzing
 
-Repositorio de contexto para el estudio de campos SMS (3GPP TS 23.040 / 23.038), PDU, técnicas de canal encubierto y fuzzing sobre redes GSM, con un sistema forense único para detectar, extraer y validar.
+Repositorio de contexto para el estudio de campos SMS (3GPP TS 23.040 / 23.038),
+PDU, técnicas de canal encubierto y fuzzing sobre redes GSM. Incluye un único
+sistema forense de extracción de anomalías SMS en Python (solo biblioteca
+estándar).
 
 ## Estructura
 
@@ -9,104 +12,253 @@ Sms_fuzzing/
 ├── README.md
 ├── .gitignore
 ├── docs/
+│   ├── ANOMALIAS_SMS.md
 │   ├── SMS_Formas_de_Envio_por_Campos_y_Mensaje_de_Prueba.docx
 │   └── Conclusiones OpenCode 1.docx
-├── capturas/
-│   ├── captura_anomalias_sms.pcap
-│   └── captura_imelody_v4.pcap
 ├── scripts/
 │   ├── sms_cli_common.py
 │   └── sms_anomaly_detector.py
 ├── tests/
 │   └── test_anomaly_detector.py
-└── skills/
-    ├── README.md
-    └── 3gpp-message-implementation/
-        ├── SKILL.md
-        └── plan-template.md
+├── skills/
+│   ├── README.md
+│   └── 3gpp-message-implementation/
+│       ├── SKILL.md
+│       └── plan-template.md
+└── migrate_to_rust.md
 ```
+
+La carpeta `capturas/` (por defecto del comando `extraer`) es opcional: el
+usuario puede crearla con sus propios archivos `.pcap`/`.pcapng` o indicar
+otra carpeta con `--dir` / `--carpeta`.
 
 ## Contenido
 
-- **`docs/SMS_Formas_de_Envio_por_Campos_y_Mensaje_de_Prueba.docx`** — Documento técnico: catálogo de 25 campos SMS con secuencias TX/RX, las 6 técnicas de canal encubierto del paper de Rafique et al., formas de envío/recepción y reglas de detección.
-- **`docs/Conclusiones OpenCode 1.docx`** — Conclusiones bibliográficas (canales encubiertos, capacidades y costes de V1–V6). Los tiempos de V1–V6 se atribuyen a la Tabla 2 del paper, con nota sobre las diferencias aritméticas respecto a 10 SMS/min.
-- **`capturas/captura_anomalias_sms.pcap`** — Captura de ejemplo con 5 paquetes GSMTAP (UDP/4729): V1, V2, V3, V4 y un TP-PID Tipo 0 en SMS-SUBMIT. El detector marca V1, V4, C2 (byte sobrante en el paquete #4) y A1 (TP-PID 0x40 en el paquete #5); V2/V3 se analizan sin anomalía.
-- **`capturas/captura_imelody_v4.pcap`** — Captura de ejemplo con 4 paquetes GSMTAP: un iMelody legítimo y tres canales V4 (payload tras `END:IMELODY`, bytes binarios y datos en IEI `0x0C`).
-- **`scripts/sms_cli_common.py`** — Utilidades comunes de consola (solo biblioteca estándar): detección de terminal interactiva, colores ANSI compatibles con Windows y `NO_COLOR`, menú con flechas (`JSON` preseleccionado, `Esc` pasa a texto), escaneo de carpetas `.pcap`/`.pcapng`, validación de cabecera PCAP y emisión de JSON.
-- **`scripts/sms_anomaly_detector.py`** — Sistema único con parser, detector, extractor y validador. Todas las reglas se tratan igual, sin grupos ni niveles de riesgo:
-  - **Canales ocultos / UDH**: V1 Single Text SMS y V4/iMelody (padding tras `END:IMELODY` en IEI `0x0C` o en la carga útil post-UDH).
-  - **TP-PID especiales**: A1 SMS Silencioso / Tipo 0 (`0x40`, sin nota de legitimidad), A2 Replace Short Message Type 1–7 (`0x41–0x47`), A3 Device Triggering (`0x48`), A7 ME Data download (`0x7D`) y A8 ME De-personalization (`0x7E`).
-  - **Anomalías de longitud**: C2 UDL declara menos bytes de los existentes (los bytes sobrantes se muestran como posible payload oculto) y C4 STATUS-REPORT con UDL inconsistente o datos sobrantes.
-  - No incluye los vectores descartados V3, V5, V6, A4–A6, A9–A10, B1–B6, C1 ni C3.
-  - `detectar`: analiza por defecto la carpeta `capturas/` (todos los `.pcap`/`.pcapng` ordenados por nombre, con detector independiente por archivo) o una carpeta indicada con `--dir`/`--carpeta`; conserva `--file` como alias obsoleto para un único archivo y `--pdu` para una PDU hexadecimal. Soporta PCAP/PCAPNG (clásico microsegundos/nanosegundos LE/BE, PCAPNG IDB/EPB/SPB), enlaces Ethernet/VLAN, Linux SLL/SLL2 y raw IP, GSMTAP solo en UDP/4729, SMPP `submit_sm`/`deliver_sm` (`short_message` y `message_payload`), autodetección de prefijo SMSC y parsing de TP-PID, DCS, UDH/UDHL/IEDL, CSMS y UDL.
-  - **Rendimiento y capturas grandes**: lectura incremental paquete a paquete (PCAP/PCAPNG y volcados hex, sin cargar el archivo completo en memoria); solo se analiza tráfico GSMTAP (UDP/4729) y SMPP (TCP/2775/3550), descartando el resto sin intentar interpretarlo como PDU; en carpetas con varios archivos se analizan en paralelo con `--jobs N` (por defecto **2**; `--jobs 1` fuerza el modo secuencial) manteniendo el orden de salida. En modo texto los registros se liberan tras imprimirse y solo se conservan totales. El progreso (archivo/porcentaje) se muestra de forma discreta en **stderr** cuando la terminal es interactiva; `--progress` lo fuerza y `--no-progress` lo oculta. En TTY se reescribe una sola línea y al terminar se limpia; nunca escribe en stdout, por lo que no rompe la salida JSON.
-  - `extraer`: extrae payloads ocultos de V1, V4/iMelody y bytes sobrantes de C2/C4 desde la carpeta `capturas/`, otra carpeta, un archivo o una PDU, con soporte de UCS-2 y STATUS-REPORT. El `TEXTO VISIBLE` se corta en `END:IMELODY` cuando hay padding oculto, que se muestra aparte en `PAYLOAD HEX` y `PAYLOAD ASCII`. Todos los hallazgos usan el mismo bloque (`PACKET / PDU`, `VECTOR CANAL`, `UBICACIÓN`, `PAYLOAD HEX`, `PAYLOAD ASCII`, `TEXTO VISIBLE`); en JSON, `location` indica `IEI 0x0C (UDH)`, `Carga útil post-UDH`, `UDH Reference Number`, `Bytes sobrantes tras TP-UD`, `Bytes sobrantes tras STATUS-REPORT` o `TP-PID (cabecera TPDU)`.
-  - `validar`: comprueba las 29 PDUs del Anexo A, las codificaciones de «mensaje de prueba» y la marca TP-SCTS del DOCX técnico.
-  - `autotest`: ejecuta las pruebas internas de todas las reglas.
-  - Solo se listan los paquetes y archivos con hallazgos; los paquetes sin anomalías no aparecen en la salida (los totales analizados siguen en el resumen), para que el resultado siga siendo corto con muchas capturas.
-  - Salida JSON con `--json` (solo JSON válido por stdout) o texto con `--no-json`; sin flags y en terminal interactiva muestra un menú con flechas (`JSON` preseleccionado, `Enter` confirma). En pipes/tests no pregunta y usa texto. `detectar`, `extraer` y `validar` aceptan `--json`/`--no-json`. Códigos de salida: `0` sin anomalías, `2` con anomalías, `1` error. Con `--json`, los diagnósticos y el progreso van a stderr.
-- **`tests/test_anomaly_detector.py`** — Suite de regresión única (81 tests) que cubre las 29 PDUs, ambas capturas, PCAP/PCAPNG, GSMTAP, SMPP, DCS/UDH, todas las reglas V1/V4/A1/A2/A3/A7/A8/C2/C4, SS7/SIGTRAN (SCTP/M3UA/SCCP/TCAP/MAP) y SGsAP/DTAP, lectura incremental, filtrado de tráfico no SMS, CLI por carpeta/archivo/PDU, `--jobs`, progreso por stderr sin romper JSON, salida JSON, menú con flechas, extracción y comprobaciones de que los vectores descartados no aparecen.
-- **`skills/`** — Skill `3gpp-message-implementation` para implementar mensajes/procedimientos 3GPP en una pila SS7/SIGTRAN, junto con su plantilla de plan. Las rutas `documentation/`, `tools/` y `src/` que menciona pertenecen al proyecto original del que se copió; en este repositorio se conserva como referencia metodológica.
-- **`references/` (retirada del árbol)** — Las fuentes primarias (7 PDF) se eliminaron del árbol de trabajo en `5878da0`. Siguen recuperables del historial de Git, por ejemplo:
-  ```powershell
-  git checkout 7f8eb97 -- references
-  ```
-  Las rutas `references/...` citadas en los DOCX se conservan como referencia bibliográfica.
+- **`docs/ANOMALIAS_SMS.md`** — Documentación técnica de las 9 reglas activas
+  (V1, V4/iMelody, A1, A2, A3, A7, A8, C2 y C4): condición exacta, campo/capa,
+  fundamento 3GPP, extracción, ejemplos JSON, tabla resumen, etiquetas exactas
+  y vectores descartados.
+- **`docs/SMS_Formas_de_Envio_por_Campos_y_Mensaje_de_Prueba.docx`** — Documento
+  técnico de referencia: catálogo de campos SMS con secuencias TX/RX, técnicas
+  de canal encubierto y reglas de detección.
+- **`docs/Conclusiones OpenCode 1.docx`** — Conclusiones bibliográficas
+  (canales encubiertos, capacidades y costes de V1–V6).
+- **`scripts/sms_cli_common.py`** — Utilidades comunes (solo biblioteca
+  estándar): detección de terminal interactiva, colores ANSI compatibles con
+  Windows y `NO_COLOR`, escaneo de carpetas `.pcap`/`.pcapng`, validación de
+  cabecera PCAP y utilidades de JSON.
+- **`scripts/sms_anomaly_detector.py`** — Único subcomando `extraer`:
+  - **Reglas activas**: V1 Single Text SMS (UDH CSMS total=1/seq=1),
+    V4/iMelody (padding tras `END:IMELODY` en IEI `0x0C` o en la carga útil
+    post-UDH), A1 SMS Silencioso / Tipo 0 (`TP-PID=0x40`), A2 Replace Short
+    Message Type 1–7 (`0x41–0x47`), A3 Device Triggering (`0x48`), A7 ME Data
+    download (`0x7D`), A8 ME De-personalization (`0x7E`), C2 bytes sobrantes
+    tras TP-UD y C4 STATUS-REPORT con UDL inconsistente o datos sobrantes.
+  - **Vectores descartados**: no se portan ni detectan V2, V3, V5, V6, A4–A6,
+    A9–A10, B1–B6, C1 ni C3. Todas las anomalías se tratan igual, sin niveles
+    ni etiquetas de riesgo.
+  - **Entradas**: carpeta `capturas/` (por defecto), otra carpeta con
+    `--dir`/`--carpeta`, un único archivo con `--file` (alias obsoleto) o una
+    PDU hexadecimal con `--pdu`. Soporta PCAP/PCAPNG (clásico
+    microsegundos/nanosegundos LE/BE, PCAPNG IDB/EPB/SPB), enlaces
+    Ethernet/VLAN, Linux SLL/SLL2 y raw IP, GSMTAP solo en UDP/4729, SMPP
+    `submit_sm`/`deliver_sm` (`short_message` y `message_payload`),
+    SCTP con reensamblado de fragmentos DATA, M3UA/SCCP/TCAP/MAP, SGsAP/DTAP
+    (TS 29.118 TLV y layout legado), autodetección de prefijo SMSC (`--smsc`)
+    y parsing de TP-PID, DCS, UDH/UDHL/IEDL, CSMS y UDL.
+  - **Extracción**: para V4/iMelody, `analysis.decoded_text` corta el texto
+    visible en `END:IMELODY` y los bytes ocultos se exponen aparte en
+    `analysis.covert_payload_hex` y `covert_payload_ascii`. V1 expone el
+    Reference Number como payload oculto; C2/C4 exponen los bytes sobrantes.
+    `analysis.location` usa `IEI 0x0C (UDH)`, `Carga útil post-UDH`,
+    `UDH Reference Number`, `Bytes sobrantes tras TP-UD`,
+    `Bytes sobrantes tras STATUS-REPORT`, `Campos obligatorios STATUS-REPORT`
+    o `TP-PID (cabecera TPDU)` para A1/A2/A3/A7/A8.
+  - **Rendimiento**: lectura incremental paquete a paquete (sin cargar el
+    archivo completo en memoria); solo se analiza tráfico GSMTAP y SMPP,
+    descartando el resto; en carpetas con varios archivos se analiza en
+    paralelo con `--jobs auto` (por defecto
+    `max(1, min(CPUs lógicas, nº de archivos, 8))`) o `--jobs N`, con orden
+    determinista; `--jobs 1` fuerza el modo secuencial.
+  - **Progreso**: línea discreta en `stderr` solo si la terminal es
+    interactiva; `--progress` lo fuerza y `--no-progress` lo oculta. Nunca se
+    escribe en `stdout`.
+  - **Filtro por vector**: `--only A1,C2,V4` filtra `items` y `correlation`
+    por prefijo de vector conservando los totales analizados; en el JSON se
+    añade `filter` solo en la raíz.
+  - **Salida JSON en archivo**: sin flags de formato, sin menú interactivo y
+    sin resultados por `stdout`. Cada ejecución guarda siempre el JSON en
+    `results/sms_extraer_YYYYMMDD_HHMMSS.json` (con sufijo `_2`, `_3`… si hay
+    colisión). `--output RUTA` o `--output CARPETA` cambia el destino. El aviso
+    de guardado solo se imprime por `stderr` si es una terminal (TTY).
+  - **Errores**: carpeta inexistente, vacía o sin `.pcap`/`.pcapng` produce
+    error por `stderr`, no guarda JSON y devuelve código `1`. Un archivo
+    inválido dentro de una carpeta válida se registra en `errors` y devuelve
+    `1`. Una PDU inválida con `--pdu` guarda JSON con `errors` y devuelve `1`.
+  - **Códigos de salida**: `0` proceso correcto (con o sin hallazgos) y `1`
+    error.
+- **`tests/test_anomaly_detector.py`** — Suite de regresión (70 tests
+  sintéticos, sin fixtures externos) que cubre parser PCAP/PCAPNG, GSMTAP,
+  SMPP, SCTP/M3UA/SCCP/TCAP/MAP, SGsAP/DTAP, DCS/UDH, todas las reglas
+  activas y descartadas, extracción, estructura JSON v2, filtro `--only`,
+  `--jobs auto`, progreso por `stderr` y códigos de salida.
+- **`skills/`** — Skill `3gpp-message-implementation` para implementar
+  mensajes/procedimientos 3GPP en una pila SS7/SIGTRAN, junto con su
+  plantilla de plan. Las rutas `documentation/`, `tools/` y `src/` que
+  menciona pertenecen al proyecto original del que se copió; en este
+  repositorio se conserva como referencia metodológica.
+- **`migrate_to_rust.md`** — Plan de migración a Rust alineado con el alcance
+  actual (solo `extraer`, JSON v2 depurado).
 
-## Validación y pruebas
+## Esquema JSON v2
 
-```powershell
-python scripts/sms_anomaly_detector.py validar
-python scripts/sms_anomaly_detector.py autotest
-python tests/test_anomaly_detector.py
-# o toda la suite:
-python -m unittest discover -s tests -p "test_*.py"
+`schema_version` vale `"2.0"`. El payload se guarda automáticamente en
+`results/sms_extraer_<timestamp>.json` (salvo que `--output` indique otro
+destino) y no se imprime por consola.
+
+### Raíz (carpeta o archivo)
+
+```json
+{
+  "tool": "sms_anomaly_detector",
+  "schema_version": "2.0",
+  "directory": "capturas",
+  "files": [],
+  "summary": {
+    "files": 0,
+    "files_with_findings": 0,
+    "pdus_analyzed": 0,
+    "items": 0,
+    "correlated_anomalies": 0,
+    "packets_read": 0,
+    "sms_candidates": 0
+  },
+  "metadata": {"smsc_mode": "auto"},
+  "errors": []
+}
 ```
+
+- En `--pdu` la raíz incluye `pdu`, `items`, `correlation`, `summary`,
+  `metadata` y `errors`; `summary` tiene `files`,
+  `files_with_findings`, `pdus_analyzed`, `items` y
+  `correlated_anomalies`.
+- En `--file` la raíz incluye `file` y `directory: null`, además de
+  `files`.
+- `filter` solo aparece en la raíz cuando se pasa `--only`; `metadata`
+  solo contiene `smsc_mode`.
+- `errors` raíz = errores de ejecución/carga; `errors` por archivo = errores
+  de parseo por paquete/PDU con `{"frame_number": N, "error": "..."}`.
+- Solo aparecen archivos/ítems con hallazgos o errores de parseo; los totales
+  analizados se conservan en `summary`.
+
+### Ítem extraído
+
+```json
+{
+  "frame_number": 4,
+  "protocol": "GSMTAP",
+  "transport": "UDP/4729",
+  "tpdu": {
+    "message_type": "SMS-DELIVER",
+    "tp_pid": "0x00",
+    "tp_dcs": "0x04",
+    "tp_udl": 23,
+    "tp_udl_unit": "octets",
+    "tp_udhi": true,
+    "tp_sri": false,
+    "tp_oa": "+34600123456",
+    "tp_da": "",
+    "tp_ra": "",
+    "sca": ""
+  },
+  "parse_validation": {
+    "exact_length": true,
+    "expected_bytes": 23,
+    "actual_bytes": 23
+  },
+  "analysis": {
+    "primary_vector": "V4 · Melodious Sound (Padding tras END:IMELODY)",
+    "location": "Carga útil post-UDH",
+    "mechanism": "3 bytes ocultos tras END:IMELODY en Carga útil post-UDH.",
+    "covert_payload_hex": "414243",
+    "covert_payload_ascii": "ABC",
+    "decoded_text": "END:IMELODY"
+  },
+  "anomalies": [
+    {
+      "vector": "V4 · Melodious Sound (Padding tras END:IMELODY)",
+      "details": "Detectados 3 bytes ocultos tras el footer iMelody en Carga Útil post-UDH: 0x414243"
+    }
+  ]
+}
+```
+
+- No existe el campo `packet`: el identificador es `frame_number` (1-based
+  por frame/registro PCAP; `null` con `--pdu`). `protocol` y `transport`
+  son campos estructurados separados (por ejemplo `GSMTAP` / `UDP/4729`,
+  `MAP/mt-forwardSM` / `SCTP/2957->2945`, `SMPP` / `TCP/2775`, o
+  `PDU` / `CLI`). Los textos `details` pueden citar `Paquete #N` sin
+  corchetes.
+- `tpdu` usa nombres normativos 3GPP TS 23.040/23.038: `message_type`
+  (TP-MTI), `tp_pid` (TP-PID), `tp_dcs` (TP-DCS), `tp_udl` (TP-UDL),
+  `tp_udl_unit` (`septets` en 7-bit, `octets` en el resto), `tp_udhi`
+  (TP-UDHI), `tp_mr` (TP-MR), `tp_sri` (TP-SRI), `tp_srr` (TP-SRR),
+  `tp_mms` (TP-MMS), `tp_oa` (TP-OA), `tp_da` (TP-DA), `tp_ra` (TP-RA) y
+  `sca` (TP-SC-Address). Los campos no aplicables al MTI se omiten o quedan
+  vacíos.
+- `parse_validation` contiene **solo** `exact_length`, `expected_bytes` y
+  `actual_bytes`. No incluye confianza, ruta de parseo, fuente ni modo SMSC.
+- `analysis.primary_vector` prioriza
+  `V4 > V1 > A1/A2/A3/A7/A8 > C2/C4 > otras`; `anomalies` conserva todos los
+  vectores aplicables. En V4/iMelody el texto visible se corta en
+  `END:IMELODY` y el payload oculto se expone aparte.
+- `analysis.location` de A1, A2, A3, A7 y A8 es siempre
+  `TP-PID (cabecera TPDU)`.
 
 ## Uso
 
 ```powershell
-# Analizar la carpeta de capturas del repositorio (por defecto: capturas/)
-python scripts/sms_anomaly_detector.py detectar
+# Extraer de la carpeta por defecto (capturas/)
+python scripts/sms_anomaly_detector.py extraer
 
-# Analizar otra carpeta de capturas
-python scripts/sms_anomaly_detector.py detectar --dir capturas
+# Extraer de otra carpeta
+python scripts/sms_anomaly_detector.py extraer --dir capturas
 
-# Análisis paralelo por archivos (2 jobs por defecto; --jobs 1 = secuencial)
-python scripts/sms_anomaly_detector.py detectar --dir capturas --jobs 2
+# Análisis paralelo por archivos (--jobs auto por defecto; --jobs 1 = secuencial)
+python scripts/sms_anomaly_detector.py extraer --dir capturas --jobs auto
 python scripts/sms_anomaly_detector.py extraer --dir capturas --jobs 2
 
-# Forzar u ocultar el progreso (por defecto solo se muestra en terminal interactiva)
-python scripts/sms_anomaly_detector.py detectar --dir capturas --progress
-python scripts/sms_anomaly_detector.py detectar --dir capturas --no-progress
+# Progreso forzado u oculto (por defecto solo en terminal interactiva)
+python scripts/sms_anomaly_detector.py extraer --dir capturas --progress
+python scripts/sms_anomaly_detector.py extraer --dir capturas --no-progress
 
-# Forzar salida JSON (solo JSON válido por stdout)
-python scripts/sms_anomaly_detector.py detectar --dir capturas --json
+# Destino del JSON y filtro de hallazgos por vector
+python scripts/sms_anomaly_detector.py extraer --dir capturas --output results/mi_escaneo.json
+python scripts/sms_anomaly_detector.py extraer --dir capturas --only V4,C2
 
-# Forzar salida de texto
-python scripts/sms_anomaly_detector.py detectar --no-json
+# Un único archivo (--file es alias obsoleto)
+python scripts/sms_anomaly_detector.py extraer --file capturas/ejemplo.pcap
 
-# Analizar un único archivo (alias obsoleto --file)
-python scripts/sms_anomaly_detector.py detectar --file capturas/captura_anomalias_sms.pcap
-
-# Analizar una PDU hexadecimal individual
-python scripts/sms_anomaly_detector.py detectar --pdu "0041000B914306103254F6000019060804112F0101EDB27B1E569741E432082EAF97C561"
-
-# Validar el DOCX técnico (también admite --json)
-python scripts/sms_anomaly_detector.py validar
-
-# Extraer payloads ocultos de la carpeta por defecto
-python scripts/sms_anomaly_detector.py extraer
-python scripts/sms_anomaly_detector.py extraer --dir capturas --json
-
-# Extraer desde otra captura, carpeta o PDU
-python scripts/sms_anomaly_detector.py extraer --file capturas/captura_imelody_v4.pcap
-python scripts/sms_anomaly_detector.py extraer --pdu "..." --smsc auto
-
-# Pruebas internas de todas las reglas
-python scripts/sms_anomaly_detector.py autotest
+# Una PDU hexadecimal individual
+python scripts/sms_anomaly_detector.py extraer --pdu "0041000B914306103254F600000441424344" --smsc auto
 ```
 
-En terminal interactiva, si no se pasa `--json` ni `--no-json`, se muestra un menú con flechas: `JSON` queda preseleccionado (`Enter` confirma), `↑/↓` cambia la opción y `Esc` usa texto legible. En pipes, tests o ejecuciones no interactivas se usa texto sin preguntar. Los colores se desactivan automáticamente con `NO_COLOR` o cuando la salida no es una terminal. El progreso se muestra en stderr solo en terminal interactiva; con `--json --progress` o al redirigir stderr se puede ver sin mezclarlo con el JSON de stdout.
+El resultado se guarda siempre en JSON y no se imprime en consola; por
+defecto se escribe en `results/sms_extraer_YYYYMMDD_HHMMSS.json` (o en la
+ruta/carpeta de `--output`). La ruta guardada solo se anuncia por `stderr`
+cuando `stderr` es una terminal. Si la carpeta de capturas no existe o no
+contiene `.pcap`/`.pcapng`, el error va a `stderr`, no se guarda JSON y se
+devuelve `1`.
 
-Material de consulta y contexto para investigación y pruebas controladas de seguridad en SMS/GSM. Revisar la sección de uso responsable del documento antes de aplicar las técnicas descritas.
+## Validación y pruebas
+
+```powershell
+# Suite completa (70 tests sintéticos)
+python -m unittest discover -s tests -p "test_*.py"
+# o directamente:
+python tests/test_anomaly_detector.py
+```
+
+Material de consulta y contexto para investigación y pruebas controladas de
+seguridad en SMS/GSM. Revisar la sección de uso responsable del documento
+antes de aplicar las técnicas descritas.

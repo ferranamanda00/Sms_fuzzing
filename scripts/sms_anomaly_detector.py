@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
 """
-Sistema único de análisis forense SMS/GSM.
+Sistema único de extracción forense de anomalías SMS/GSM.
 
-Reúne en un solo ejecutable el parser de PDUs/SMPP/capturas, el detector de
-anomalías V1, V4 (iMelody), A1, A2, A3, A7, A8, C2 y C4, el extractor de
-payloads y el validador del documento técnico.
+Reúne el parser de PDUs/SMPP/capturas, el detector de anomalías V1, V4
+(iMelody), A1, A2, A3, A7, A8, C2 y C4 y el extractor de payloads ocultos.
 
-Subcomandos:
-  detectar  Analiza una carpeta de capturas (por defecto capturas/) o una PDU hexadecimal.
+Subcomando:
   extraer   Extrae los payloads ocultos de una carpeta, archivo o PDU.
-  validar   Valida las PDUs y codificaciones del DOCX técnico.
-  autotest  Ejecuta las pruebas internas del detector.
 """
 
 from __future__ import annotations
 
 import argparse
-import html
+import json
+from datetime import datetime
 import multiprocessing
 import os
 import re
@@ -24,8 +21,6 @@ import struct
 import sys
 import threading
 import time
-import zipfile
-from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -369,6 +364,8 @@ def iter_pcap_stream(
     with open(filepath, 'rb') as f:
         file_size = os.fstat(f.fileno()).st_size
         last_report = 0.0
+        # Estado de reensamblado SCTP por archivo (fragmentos DATA B/E).
+        sctp_reassembly: Dict[Any, Any] = {}
 
         def report_progress(current: int, force: bool = False) -> None:
             nonlocal last_report
@@ -419,7 +416,8 @@ def iter_pcap_stream(
                 if stats is not None:
                     stats["packets_read"] = stats.get("packets_read", 0) + 1
                 report_progress(offset)
-                for item in extract_sms_from_raw_packet(pkt_cnt, network_type, pkt_payload):
+                for item in extract_sms_from_raw_packet(
+                        pkt_cnt, network_type, pkt_payload, sctp_reassembly):
                     if stats is not None:
                         stats["sms_candidates"] = stats.get("sms_candidates", 0) + 1
                     yield item
@@ -514,7 +512,8 @@ def iter_pcap_stream(
                         pkt_cnt += 1
                         if stats is not None:
                             stats["packets_read"] = stats.get("packets_read", 0) + 1
-                        for item in extract_sms_from_raw_packet(pkt_cnt, link, pkt_data):
+                        for item in extract_sms_from_raw_packet(
+                                pkt_cnt, link, pkt_data, sctp_reassembly):
                             if stats is not None:
                                 stats["sms_candidates"] = stats.get("sms_candidates", 0) + 1
                             yield item
@@ -526,7 +525,8 @@ def iter_pcap_stream(
                     pkt_cnt += 1
                     if stats is not None:
                         stats["packets_read"] = stats.get("packets_read", 0) + 1
-                    for item in extract_sms_from_raw_packet(pkt_cnt, link, pkt_data):
+                    for item in extract_sms_from_raw_packet(
+                            pkt_cnt, link, pkt_data, sctp_reassembly):
                         if stats is not None:
                             stats["sms_candidates"] = stats.get("sms_candidates", 0) + 1
                         yield item
@@ -540,7 +540,8 @@ def iter_pcap_stream(
                         pkt_cnt += 1
                         if stats is not None:
                             stats["packets_read"] = stats.get("packets_read", 0) + 1
-                        for item in extract_sms_from_raw_packet(pkt_cnt, link, pkt_data):
+                        for item in extract_sms_from_raw_packet(
+                                pkt_cnt, link, pkt_data, sctp_reassembly):
                             if stats is not None:
                                 stats["sms_candidates"] = stats.get("sms_candidates", 0) + 1
                             yield item
@@ -623,7 +624,7 @@ def _looks_like_rpdu(data: bytes) -> bool:
     """Heurística conservadora para RP-DATA/RP-ACK/RP-ERROR/SMS-SUBMIT-REPORT."""
     if len(data) < 5:
         return False
-    mti = data[0]
+    mti = data[0] & 0x07
     if mti not in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06):
         return False
     # RP-SMMA: solo MTI + MR
@@ -729,8 +730,9 @@ def _parse_rpdu(rpdu: bytes) -> Optional[Dict[str, Any]]:
     """Extrae la TPDU de un RPDU (RP-DATA). Devuelve None si no aplica."""
     if len(rpdu) < 2:
         return None
-    mti = rpdu[0]
-    # RP-DATA solamente: contiene TPDU en RP-User-Data.
+    raw_mti = rpdu[0]
+    mti = raw_mti & 0x07
+    # RP-DATA solamente: contiene TPDU en RP-User-Data (Autram enmascara 0x07).
     if mti not in (0x00, 0x01):
         return None
     if not _looks_like_rpdu(rpdu):
@@ -770,40 +772,48 @@ def _extract_tpdus_from_rpdu_payload(payload: bytes) -> List[bytes]:
     return tpdus
 
 
+_DTAP_CP_DATA_RE = re.compile(
+    rb"[\x09\x19\x29\x39\x49\x59\x69\x79\x89\x99\xa9\xb9\xc9\xd9\xe9\xf9]\x01")
+
+
 def _extract_sms_from_dtap_payload(data: bytes) -> List[Tuple[str, bytes]]:
     """Busca CP-DATA/RP-DATA con TPDU dentro de un flujo DTAP/NAS."""
     found: List[Tuple[str, bytes]] = []
     seen: set = set()
     i = 0
-    while i + 3 <= len(data):
-        # DTAP SMS: PD=0x09, TI+type. CP-DATA = 0x01.
-        if (data[i] & 0x0F) == 0x09 and data[i + 1] == 0x01:
-            # CP-User-Data IEI normalmente 0x01, longitud 1 byte.
-            # Layout común: [PD/TI][01 CP-DATA][len][RPDU...]
-            cp_len = data[i + 2]
-            rp_start = i + 3
-            rp_end = rp_start + cp_len
-            if cp_len >= 2 and rp_end <= len(data):
-                rpdu = data[rp_start:rp_end]
-                parsed = _parse_rpdu(rpdu)
+    n = len(data)
+    while i + 3 <= n:
+        # DTAP SMS: PD=0x09 (nibble bajo), TI en nibble alto; CP-DATA = 0x01.
+        match = _DTAP_CP_DATA_RE.search(data, i)
+        if match is None:
+            break
+        i = match.start()
+        if i + 3 > n:
+            break
+        # CP-User-Data IEI normalmente 0x01, longitud 1 byte.
+        # Layout común: [PD/TI][01 CP-DATA][len][RPDU...]
+        cp_len = data[i + 2]
+        rp_start = i + 3
+        rp_end = rp_start + cp_len
+        if cp_len >= 2 and rp_end <= n:
+            parsed = _parse_rpdu(data[rp_start:rp_end])
+            if parsed and parsed["tpdu"] not in seen:
+                seen.add(parsed["tpdu"])
+                found.append(("DTAP/RP", parsed["tpdu"]))
+                i = rp_end
+                continue
+        # Variante con IEI de CP-User-Data: [PD/TI][01][01 IEI][len][RPDU]
+        if i + 4 <= n and data[i + 2] == 0x01:
+            cp_len2 = data[i + 3]
+            rp_start2 = i + 4
+            rp_end2 = rp_start2 + cp_len2
+            if cp_len2 >= 2 and rp_end2 <= n:
+                parsed = _parse_rpdu(data[rp_start2:rp_end2])
                 if parsed and parsed["tpdu"] not in seen:
                     seen.add(parsed["tpdu"])
                     found.append(("DTAP/RP", parsed["tpdu"]))
-                    i = rp_end
+                    i = rp_end2
                     continue
-            # Variante con IEI de CP-User-Data: [PD/TI][01][01 IEI][len][RPDU]
-            if i + 4 <= len(data) and data[i + 2] == 0x01:
-                cp_len2 = data[i + 3]
-                rp_start2 = i + 4
-                rp_end2 = rp_start2 + cp_len2
-                if cp_len2 >= 2 and rp_end2 <= len(data):
-                    rpdu = data[rp_start2:rp_end2]
-                    parsed = _parse_rpdu(rpdu)
-                    if parsed and parsed["tpdu"] not in seen:
-                        seen.add(parsed["tpdu"])
-                        found.append(("DTAP/RP", parsed["tpdu"]))
-                        i = rp_end2
-                        continue
         i += 1
     return found
 
@@ -887,6 +897,28 @@ def _parse_return_result_component(value: bytes) -> Dict[str, Any]:
     return {"invoke_id": invoke_id, "opcode": opcode, "result": result}
 
 
+_TPDU_DIRECT_VALIDATOR: Optional["SMSAnomalyDetector"] = None
+
+
+def _looks_like_direct_tpdu(tpdu: bytes) -> bool:
+    """Valida un TPDU SMS directo en sm-RP-UI (sin envoltorio RP-DATA).
+
+    Algunos stacks colocan el TPDU tal cual dentro del OCTET STRING
+    sm-RP-UI. Se exige estructura completa y longitud exacta para no
+    confundir otros OCTET STRING del argumento MAP con un SMS.
+    """
+    if not _looks_like_tpdu(tpdu):
+        return False
+    global _TPDU_DIRECT_VALIDATOR
+    try:
+        if _TPDU_DIRECT_VALIDATOR is None:
+            _TPDU_DIRECT_VALIDATOR = SMSAnomalyDetector(smsc_mode="no")
+        res, _state = _TPDU_DIRECT_VALIDATOR._analyze_tpdu(tpdu, 0, "N/A", "MAP")
+    except Exception:
+        return False
+    return bool(res) and "error" not in res and bool(res.get("_exact_length"))
+
+
 def _extract_tpdus_from_map_argument(arg: bytes) -> List[bytes]:
     """Extrae TPDU(s) de sm-RP-UI dentro de argumentos MAP SMS."""
     tpdus: List[bytes] = []
@@ -907,14 +939,9 @@ def _extract_tpdus_from_map_argument(arg: bytes) -> List[bytes]:
                 if parsed:
                     add(parsed["tpdu"])
                     continue
-                # Algunas implementaciones meten TPDU directo (raro); validar suavemente.
-                if 2 <= len(val) <= 250:
-                    # no agregar a ciegas: solo si parece TPDU SMS válido por MTI
-                    first = val[0]
-                    mti = first & 0x03
-                    if mti in (0, 1, 2) and len(val) >= 10:
-                        # Evitar falsos positivos: debe parecer RPDU no parseado o TPDU
-                        pass
+                # Algunos stacks meten el TPDU directo en sm-RP-UI (sin RP-DATA).
+                if _looks_like_direct_tpdu(val):
+                    add(val)
             if tag & 0x20 and val:
                 walk(val, depth + 1)
 
@@ -930,6 +957,8 @@ def _extract_tpdus_from_map_argument(arg: bytes) -> List[bytes]:
                 parsed = _parse_rpdu(candidate)
                 if parsed:
                     add(parsed["tpdu"])
+                elif _looks_like_direct_tpdu(candidate):
+                    add(candidate)
                 i = lidx + length
                 continue
         i += 1
@@ -1047,7 +1076,11 @@ def _extract_tpdus_from_sccp_udt(data: bytes) -> List[Tuple[str, bytes]]:
             ud_len = struct.unpack_from("<H", data, data_pos)[0]
             ud_start = data_pos + 2
         ud_end = ud_start + ud_len
-        if ud_end > len(data) or ud_len == 0:
+        if ud_len == 0 or ud_end > len(data):
+            # Autram (Q.713 §4.10) lee el TCAP hasta el final del segmento:
+            # algunas trazas no rellenan el octeto de longitud de XUDT.
+            if ud_start < len(data):
+                return _extract_tcap_or_dtap(data[ud_start:])
             return []
         return _extract_tcap_or_dtap(data[ud_start:ud_end])
     # DT1
@@ -1105,9 +1138,12 @@ def _extract_tpdus_from_m3ua(payload: bytes) -> List[Tuple[str, bytes]]:
     if not (msg_class == 0x01 and msg_type == 0x01):  # Transfer / Payload Data
         return []
     msg_len = struct.unpack(">I", payload[4:8])[0]
+    # Autram rechaza mensajes truncados (msg_len > len): longitudes inventadas
+    # provocan falsos positivos al reinterpretar bytes posteriores.
     if msg_len < 8 or msg_len > len(payload):
-        msg_len = len(payload)
-    # Buscar parámetro Protocol Data (tag 0x0210)
+        return []
+    found: List[Tuple[str, bytes]] = []
+    # Buscar parámetros Protocol Data (tag 0x0210)
     pos = 8
     while pos + 4 <= msg_len:
         tag, plen = struct.unpack(">HH", payload[pos:pos + 4])
@@ -1117,57 +1153,95 @@ def _extract_tpdus_from_m3ua(payload: bytes) -> List[Tuple[str, bytes]]:
         if tag == 0x0210 and len(val) >= 16:
             # OPC(4) DPC(4) SI(1) NI(1) MP(1) SLS(1) + protocol data
             si = val[8]
-            proto_data = val[12:] if len(val) > 12 else b""
+            proto_data = val[12:]
             if si == 3 and proto_data:  # SCCP
-                return _extract_tpdus_from_sccp_udt(proto_data)
-            # SI 5/6 etc no son SCCP SMS
-            return []
+                found.extend(_extract_tpdus_from_sccp_udt(proto_data))
         # padding
         pad = (4 - (plen % 4)) % 4
         pos += plen + pad
-    return []
+    return found
+
+
+SGSAP_IEI_NAS_MESSAGE_DATA = 0x16
+
+
+def _parse_sgsap_ies(payload: bytes, start: int, len_size: int
+                     ) -> Optional[List[bytes]]:
+    """Devuelve los valores del IE NAS-Message-Data o None si la TLV no cuadra.
+
+    ``len_size`` es 1 para el formato TS 29.118/Autram
+    (IEI + longitud de 1 octeto + valor) y 2 para el formato legado
+    observado en algunas trazas (IEI + longitud de 2 octetos + valor).
+    """
+    nas_values: List[bytes] = []
+    pos = start
+    n = len(payload)
+    while pos < n:
+        if pos + 1 + len_size > n:
+            return None
+        iei = payload[pos]
+        if len_size == 1:
+            ie_len = payload[pos + 1]
+        else:
+            ie_len = (payload[pos + 1] << 8) | payload[pos + 2]
+        val_start = pos + 1 + len_size
+        val_end = val_start + ie_len
+        if val_end > n:
+            return None
+        if iei == SGSAP_IEI_NAS_MESSAGE_DATA:
+            nas_values.append(payload[val_start:val_end])
+        pos = val_end
+    return nas_values if pos == n else None
 
 
 def _extract_tpdus_from_sgsap(payload: bytes) -> List[Tuple[str, bytes]]:
-    """Extrae TPDUs SMS de SGsAP (NAS message container con DTAP SMS)."""
+    """Extrae TPDUs SMS de SGsAP (NAS message container con DTAP SMS).
+
+    Sigue el formato de TS 29.118 y Autram: Message Type (1 octeto) seguido
+    de IEs IEI + longitud (1 octeto) + valor. Se conserva compatibilidad con
+    el layout legado que incluía una longitud de mensaje de 3 octetos y
+    longitudes de IE de 2 octetos.
+    """
     found: List[Tuple[str, bytes]] = []
     seen: set = set()
-    if len(payload) < 4:
+    if len(payload) < 2:
         return found
-    # SGsAP: msg_type(1), length(3) big-endian-ish? En la práctica: msg_type + 3 bytes len.
-    # Luego IEs: IEI(1) + length(2) + value. NAS message container IEI = 0x16.
-    pos = 4
-    while pos + 3 <= len(payload):
-        iei = payload[pos]
-        if pos + 3 > len(payload):
-            break
-        ie_len = struct.unpack(">H", payload[pos + 1:pos + 3])[0]
-        ie_start = pos + 3
-        ie_end = ie_start + ie_len
-        if ie_end > len(payload):
-            break
-        ie_val = payload[ie_start:ie_end]
-        if iei == 0x16:  # NAS message container
+
+    layouts: List[Tuple[int, int]] = []
+    if len(payload) >= 4 and int.from_bytes(payload[1:4], "big") == len(payload) - 4:
+        layouts.append((4, 2))
+    layouts.append((1, 1))
+    if len(payload) >= 4:
+        layouts.append((4, 2))
+
+    for ies_start, len_size in layouts:
+        nas_values = _parse_sgsap_ies(payload, ies_start, len_size)
+        if not nas_values:
+            continue
+        for ie_val in nas_values:
             for label, tpdu in _extract_sms_from_dtap_payload(ie_val):
                 if tpdu not in seen:
                     seen.add(tpdu)
                     found.append(("SGsAP/" + label, tpdu))
-        pos = ie_end
-    # Fallback: escaneo directo
-    if not found:
-        for label, tpdu in _extract_sms_from_dtap_payload(payload):
-            if tpdu not in seen:
-                seen.add(tpdu)
-                found.append(("SGsAP/" + label, tpdu))
+        if found:
+            return found
+
+    # Fallback: escaneo directo del contenedor por si algún stack omite TLVs.
+    for label, tpdu in _extract_sms_from_dtap_payload(payload):
+        if tpdu not in seen:
+            seen.add(tpdu)
+            found.append(("SGsAP/" + label, tpdu))
     return found
 
 
-def _extract_sms_from_sctp_payload(pkt_num: int, proto: int, l4_payload: bytes) -> List[Tuple[str, Any]]:
+def _extract_sms_from_sctp_payload(pkt_num: int, proto: int, l4_payload: bytes,
+                                   reassembly: Optional[Dict[Any, Any]] = None
+                                   ) -> List[Tuple[str, Any]]:
     results: List[Tuple[str, Any]] = []
     if proto != 132 or len(l4_payload) < 16:
         return results
     # SCTP common header: src(2) dst(2) vtag(4) checksum(4)
-    src_port, dst_port = struct.unpack(">HH", l4_payload[:4])
+    src_port, dst_port, vtag = struct.unpack(">HHI", l4_payload[:8])
     pos = 12
     seen: set = set()
     while pos + 4 <= len(l4_payload):
@@ -1179,12 +1253,47 @@ def _extract_sms_from_sctp_payload(pkt_num: int, proto: int, l4_payload: bytes) 
         chunk_value = l4_payload[pos + 4:pos + chunk_len]
         if chunk_type == SCTP_CHUNK_DATA and len(chunk_value) >= 12:
             # TSN(4) stream_id(2) stream_seq(2) ppid(4) + user data
-            ppid = struct.unpack(">I", chunk_value[8:12])[0]
+            tsn, stream_id, stream_seq, ppid = struct.unpack(
+                ">IHHI", chunk_value[:12])
             user_data = chunk_value[12:]
-            # Solo segmentos completos (B y E). Fragmentados se ignoran por ahora.
             b_bit = (chunk_flags & 0x02) != 0
             e_bit = (chunk_flags & 0x01) != 0
-            if b_bit and e_bit and user_data:
+            message: Optional[Tuple[int, bytes]] = None
+            frag_key = (src_port, dst_port, vtag, stream_id, stream_seq)
+            if b_bit and e_bit:
+                if reassembly is not None:
+                    reassembly.pop(frag_key, None)
+                if user_data:
+                    message = (ppid, user_data)
+            elif reassembly is not None:
+                # Reensamblado SCTP (RFC 4960 §3.3.1): B inicia, E cierra y
+                # los fragmentos consecutivos comparten stream y comparten
+                # stream sequence con TSNs consecutivos.
+                if b_bit:
+                    reassembly[frag_key] = {
+                        "buf": bytearray(user_data),
+                        "ppid": ppid,
+                        "last_tsn": tsn,
+                    }
+                else:
+                    entry = reassembly.get(frag_key)
+                    if entry is not None:
+                        if entry["last_tsn"] + 1 == tsn:
+                            entry["buf"].extend(user_data)
+                            entry["last_tsn"] = tsn
+                            if not entry["ppid"] and ppid:
+                                entry["ppid"] = ppid
+                            if e_bit:
+                                if entry["buf"]:
+                                    message = (entry["ppid"], bytes(entry["buf"]))
+                                del reassembly[frag_key]
+                        else:
+                            del reassembly[frag_key]
+                if len(reassembly) > 512:
+                    for old_key in list(reassembly)[:256]:
+                        reassembly.pop(old_key, None)
+            if message is not None:
+                ppid, user_data = message
                 extracted: List[Tuple[str, bytes]] = []
                 if ppid == M3UA_PPID:
                     extracted = _extract_tpdus_from_m3ua(user_data)
@@ -1203,7 +1312,9 @@ def _extract_sms_from_sctp_payload(pkt_num: int, proto: int, l4_payload: bytes) 
 
 
 def extract_sms_from_raw_packet(pkt_num: int, link_type: int,
-                                raw_pkt: bytes) -> List[Tuple[str, Any]]:
+                                raw_pkt: bytes,
+                                reassembly: Optional[Dict[Any, Any]] = None
+                                ) -> List[Tuple[str, Any]]:
     results: List[Tuple[str, Any]] = []
     idx = 0
     eth_type = 0x0800
@@ -1332,7 +1443,8 @@ def extract_sms_from_raw_packet(pkt_num: int, link_type: int,
                         pos += cmd_len
 
     elif proto == 132:  # SCTP (SS7/SIGTRAN: M3UA/SCCP/TCAP/MAP, SGsAP)
-        results.extend(_extract_sms_from_sctp_payload(pkt_num, proto, l4_payload))
+        results.extend(_extract_sms_from_sctp_payload(
+            pkt_num, proto, l4_payload, reassembly))
 
     return results
 
@@ -1623,6 +1735,8 @@ class SMSAnomalyDetector:
         extra_bytes = b""
         exact_length = True
         length_ok = True
+        expected_length: Optional[int] = None
+        actual_length: Optional[int] = None
         has_udl = False
         csms_info: Optional[Tuple[str, int, int]] = None
         udh_info: Optional[Dict[str, Any]] = None
@@ -1654,6 +1768,8 @@ class SMSAnomalyDetector:
             idx += 1
             expected = self._expected_ud_bytes(dcs, udl)
             actual = len(raw) - idx
+            expected_length = expected
+            actual_length = actual
             user_data = raw[idx:idx + expected]
             if actual > expected:
                 extra_bytes = raw[idx + expected:]
@@ -1694,6 +1810,8 @@ class SMSAnomalyDetector:
             if has_udl:
                 expected = self._expected_ud_bytes(dcs, udl)
                 actual = len(raw) - idx
+                expected_length = expected
+                actual_length = actual
                 user_data = raw[idx:idx + expected]
                 if actual > expected:
                     extra_bytes = raw[idx + expected:]
@@ -1701,6 +1819,8 @@ class SMSAnomalyDetector:
                     length_ok = False
                 exact_length = (actual == expected)
             else:
+                expected_length = 0
+                actual_length = len(raw) - idx
                 if idx < len(raw):
                     extra_bytes = raw[idx:]
                     length_ok = False
@@ -1776,6 +1896,11 @@ class SMSAnomalyDetector:
             "csms_info": csms_info,
             "benign_text": benign_text,
             "anomalies": anomalies,
+            "parse_validation": {
+                "exact_length": bool(exact_length),
+                "expected_bytes": expected_length,
+                "actual_bytes": actual_length,
+            },
             "_exact_length": exact_length,
             "_length_ok": length_ok,
         }
@@ -1909,6 +2034,11 @@ class SMSAnomalyDetector:
             "csms_info": csms_info,
             "benign_text": benign_text,
             "anomalies": anomalies,
+            "parse_validation": {
+                "exact_length": True,
+                "expected_bytes": len(short_message),
+                "actual_bytes": len(short_message),
+            },
         }
         self.stateful_analyzer.register_message(
             sender, recipient, dcs, srr_flag, msg_type, csms_info, packet_id)
@@ -1919,91 +2049,6 @@ class SMSAnomalyDetector:
         correlated = self.stateful_analyzer.evaluate_correlations()
         self.anomalies_found.extend(correlated)
         return correlated
-
-
-_SCTS_HEX = "62215121436580"
-_DT_HEX = "62215121446580"
-
-
-def _test_encode_addr(digits: str) -> bytes:
-    body = digits.lstrip("+")
-    out = bytearray()
-    for i in range(0, len(body), 2):
-        lo = int(body[i])
-        hi = int(body[i + 1]) if i + 1 < len(body) else 0xF
-        out.append((hi << 4) | lo)
-    return bytes([len(body), 0x91]) + bytes(out)
-
-
-def _test_deliver(pid: int, dcs: int = 0x00, ud: bytes = b"",
-                  udl: Optional[int] = None, extra: bytes = b"") -> bytes:
-    if udl is None:
-        udl = len(ud)
-    return (b"\x00\x00" + _test_encode_addr("34600123456") +
-            bytes([pid, dcs]) + bytes.fromhex(_SCTS_HEX) +
-            bytes([udl]) + ud + extra)
-
-
-def _test_status_report(pi: int = 0x00, optional: bytes = b"",
-                        extra: bytes = b"") -> bytes:
-    return (b"\x00\x02\x00" + _test_encode_addr("34600123456") +
-            bytes.fromhex(_SCTS_HEX) + bytes.fromhex(_DT_HEX) +
-            b"\x00" + bytes([pi]) + optional + extra)
-
-
-def run_self_tests() -> bool:
-    print("[*] Ejecutando suite de pruebas de detección de anomalías SMS...")
-
-    test_cases = [
-        ("V1 Single Text",
-         bytes.fromhex("0041000B914306103254F6000019060804112F0101EDB27B1E569741E432082EAF97C561"),
-         "V1 · Single Text SMS"),
-
-        ("iMelody Padding (V4)",
-         bytes.fromhex("0051000B914306103254F600040011020500454E443A494D454C4F445941424344"),
-         "V4 · Melodious Sound"),
-        ("A1 SMS Silencioso DELIVER",
-         _test_deliver(pid=0x40),
-         "A1 · SMS Silencioso / Tipo 0"),
-        ("A2 Replace Short Message Type 5",
-         _test_deliver(pid=0x45),
-         "A2 · Replace Short Message Type 5"),
-        ("A3 Device Triggering",
-         _test_deliver(pid=0x48),
-         "A3 · Device Triggering Short Message"),
-        ("A7 ME Data download",
-         _test_deliver(pid=0x7D),
-         "A7 · ME Data download"),
-        ("A8 ME De-personalization",
-         _test_deliver(pid=0x7E),
-         "A8 · ME De-personalization Short Message"),
-        ("C2 UDL con bytes sobrantes",
-         _test_deliver(pid=0x00, dcs=0x04, ud=b"OK", udl=2,
-                       extra=bytes.fromhex("DEADBEEF")),
-         "C2 · Inconsistencia UDL"),
-        ("C4 STATUS-REPORT truncado",
-         _test_status_report(pi=0x04, optional=bytes([5]) + b"AB"),
-         "C4 · STATUS-REPORT con UDL inconsistente"),
-    ]
-
-    all_passed = True
-    for name, pdu, expected_vector in test_cases:
-        detector = SMSAnomalyDetector(smsc_mode="auto")
-        res = detector.analyze_pdu_bytes(pdu, name)
-        if "error" in res:
-            print(f"  [FAIL] Test '{name}': error de parseo ({res['error']}).")
-            all_passed = False
-            continue
-        found = any(expected_vector in a["vector"]
-                    for a in res.get("anomalies", []))
-        if found:
-            print(f"  [OK] Test '{name}': Detectado correctamente.")
-        else:
-            print(f"  [FAIL] Test '{name}': No se detectó la anomalía esperada "
-                  f"'{expected_vector}' ({res.get('anomalies')}).")
-            all_passed = False
-
-    return all_passed
 
 
 def _escape_bytes(data: bytes) -> str:
@@ -2039,32 +2084,32 @@ class CovertPayloadExtractor:
         if "error" in res:
             return {"error": res["error"]}
         packet_name = packet_name or res.get("packet_id", "PDU")
-        sender = res.get("sender") or ""
-        recipient = res.get("recipient") or ""
-        address = sender if sender else (recipient if recipient else "N/A")
+        pkt = _parse_packet_label(packet_name)
         anomalies: List[Dict[str, str]] = res.get("anomalies", [])
         udh = res.get("udh") or {}
         ies = udh.get("ies", []) if udh.get("valid") else []
         payload_after_udh = udh.get("payload_after", b"") if udh.get("valid") else b""
         csms = res.get("csms_info")
+        dcs_info = classify_dcs(int(str(res.get("dcs", "0x00")), 16)) if isinstance(res.get("dcs"), str) else {}
 
         info: Dict[str, Any] = {
-            "packet": packet_name,
-            "type": res.get("type", "DESCONOCIDO"),
-            "address": address,
-            "sender": sender,
-            "recipient": recipient,
-            "pid": res.get("pid", "0x00"),
-            "dcs": res.get("dcs", "0x00"),
-            "udl": res.get("udl", 0),
-            "vector": "Sin anomalía detectada",
-            "location": "",
-            "covert_payload_hex": "",
-            "covert_payload_ascii": "",
-            "mechanism": "",
-            "benign_text": res.get("benign_text", "") or "",
+            "frame_number": pkt["frame_number"],
+            "protocol": pkt["protocol"],
+            "transport": pkt["transport"],
+            "tpdu": _tpdu_fields(res, include_address=True),
+            "parse_validation": _parse_validation_for(res),
+            "analysis": {
+                "primary_vector": "Sin anomalía detectada",
+                "location": "",
+                "mechanism": "",
+                "covert_payload_hex": "",
+                "covert_payload_ascii": "",
+                "decoded_text": res.get("benign_text", "") or "",
+            },
             "anomalies": anomalies,
         }
+        # Unidad de TP-UDL según TS 23.040/23.038 (7-bit: septetos; resto: octetos).
+        info["tpdu"]["tp_udl_unit"] = "septets" if dcs_info.get("codec") == "7bit" else "octets"
 
         # Prioridad del vector mostrado: iMelody (V4) > V1 > C2/C4 > otras.
         def find_anomaly(prefix: str, contains: Optional[str] = None) -> Optional[Dict[str, str]]:
@@ -2088,6 +2133,7 @@ class CovertPayloadExtractor:
         v4_post = find_anomaly("V4", "post-UDH")
         v4_any = v4_iei or v4_post or find_anomaly("V4")
         v1 = find_anomaly("V1")
+        analysis = info["analysis"]
 
         if v4_any:
             hidden = b""
@@ -2102,21 +2148,21 @@ class CovertPayloadExtractor:
                     break
             if v4_iei is not None and iei_0c_trailing is not None:
                 hidden = iei_0c_trailing
-                info["location"] = "IEI 0x0C (UDH)"
+                analysis["location"] = "IEI 0x0C (UDH)"
                 if iei_0c_visible:
-                    info["benign_text"] = iei_0c_visible.decode("latin-1", errors="replace")
+                    analysis["decoded_text"] = iei_0c_visible.decode("latin-1", errors="replace")
             else:
                 footer_idx = payload_after_udh.find(b"END:IMELODY")
                 if footer_idx != -1:
                     hidden = payload_after_udh[footer_idx + len(b"END:IMELODY"):]
                 elif iei_0c_trailing:
                     hidden = iei_0c_trailing
-                info["location"] = "Carga útil post-UDH"
-            info["vector"] = v4_any["vector"]
-            info["covert_payload_hex"] = hidden.hex().upper()
-            info["covert_payload_ascii"] = _escape_bytes(hidden)
-            info["mechanism"] = (
-                f"{len(hidden)} bytes ocultos tras END:IMELODY en {info['location']}."
+                analysis["location"] = "Carga útil post-UDH"
+            analysis["primary_vector"] = v4_any["vector"]
+            analysis["covert_payload_hex"] = hidden.hex().upper()
+            analysis["covert_payload_ascii"] = _escape_bytes(hidden)
+            analysis["mechanism"] = (
+                f"{len(hidden)} bytes ocultos tras END:IMELODY en {analysis['location']}."
             )
         elif v1:
             ie = concat_ie()
@@ -2128,227 +2174,227 @@ class CovertPayloadExtractor:
                     ref_bytes = bytes.fromhex(csms[0])
                 except Exception:
                     ref_bytes = b""
-            info["vector"] = v1["vector"]
-            info["location"] = "UDH Reference Number"
-            info["covert_payload_hex"] = ref_bytes.hex().upper()
-            info["covert_payload_ascii"] = _escape_bytes(ref_bytes)
-            info["mechanism"] = (
+            analysis["primary_vector"] = v1["vector"]
+            analysis["location"] = "UDH Reference Number"
+            analysis["covert_payload_hex"] = ref_bytes.hex().upper()
+            analysis["covert_payload_ascii"] = _escape_bytes(ref_bytes)
+            analysis["mechanism"] = (
                 f"Incrustados {len(ref_bytes)} bytes secretos en el campo Reference Number "
                 "del UDH (total=1, seq=1)."
             )
         elif find_anomaly("A1") or find_anomaly("A2") or find_anomaly("A3") or find_anomaly("A7") or find_anomaly("A8"):
             a_anom = (find_anomaly("A1") or find_anomaly("A2") or find_anomaly("A3")
                       or find_anomaly("A7") or find_anomaly("A8"))
-            info["vector"] = a_anom["vector"]
+            analysis["primary_vector"] = a_anom["vector"]
             vec = a_anom.get("vector", "")
-            if vec.startswith("A1") or vec.startswith("A2"):
-                info["location"] = "TP-PID (cabecera TPDU)"
-            elif vec.startswith("A3"):
-                info["location"] = "TP-DCS (cabecera TPDU)"
-            elif vec.startswith("A7") or vec.startswith("A8"):
-                info["location"] = "UDH (cabecera TP-UD)"
+            if vec.startswith(("A1", "A2", "A3", "A7", "A8")):
+                analysis["location"] = "TP-PID (cabecera TPDU)"
             # Si también hay C2/C4, conservar payload sobrante como evidencia secundaria.
             extra_bytes = res.get("extra_bytes") or b""
             c_anom = find_anomaly("C2") or find_anomaly("C4")
             if c_anom and extra_bytes:
-                info["covert_payload_hex"] = extra_bytes.hex().upper()
-                info["covert_payload_ascii"] = _escape_bytes(extra_bytes)
-                info["mechanism"] = (
+                analysis["covert_payload_hex"] = extra_bytes.hex().upper()
+                analysis["covert_payload_ascii"] = _escape_bytes(extra_bytes)
+                analysis["mechanism"] = (
                     f"{len(extra_bytes)} bytes sobrantes fuera del TP-UD (además de {vec.split('·')[0].strip()})."
                 )
         elif find_anomaly("C2") or find_anomaly("C4"):
             c_anom = find_anomaly("C2") or find_anomaly("C4")
             extra_bytes = res.get("extra_bytes") or b""
-            info["vector"] = c_anom["vector"]
+            analysis["primary_vector"] = c_anom["vector"]
             if c_anom["vector"].startswith("C2"):
-                info["location"] = "Bytes sobrantes tras TP-UD"
+                analysis["location"] = "Bytes sobrantes tras TP-UD"
             elif extra_bytes:
-                info["location"] = "Bytes sobrantes tras STATUS-REPORT"
+                analysis["location"] = "Bytes sobrantes tras STATUS-REPORT"
             else:
-                info["location"] = "Campos obligatorios STATUS-REPORT"
-            info["covert_payload_hex"] = extra_bytes.hex().upper()
-            info["covert_payload_ascii"] = _escape_bytes(extra_bytes) if extra_bytes else ""
+                analysis["location"] = "Campos obligatorios STATUS-REPORT"
+            analysis["covert_payload_hex"] = extra_bytes.hex().upper()
+            analysis["covert_payload_ascii"] = _escape_bytes(extra_bytes) if extra_bytes else ""
             if extra_bytes:
-                info["mechanism"] = (
+                analysis["mechanism"] = (
                     f"{len(extra_bytes)} bytes sobrantes fuera del TP-UD."
                 )
         elif anomalies:
-            info["vector"] = anomalies[0].get("vector", "Sin anomalía detectada")
+            analysis["primary_vector"] = anomalies[0].get("vector", "Sin anomalía detectada")
 
         return info
 
 
-def _fmt_hex(value: str) -> str:
+TOOL_NAME = "sms_anomaly_detector"
+SCHEMA_VERSION = "2.0"
+
+
+def _parse_packet_label(packet_name: Optional[str]) -> Dict[str, Any]:
+    """Descompone la etiqueta interna de paquete en campos estructurados.
+
+    Acepta el formato interno "Paquete #N [protocolo transporte]" y etiquetas
+    simples ("PDU-CLI", "PDU", "SMPP", "Hex Stream #N"). Devuelve
+    frame_number, protocol y transport; no son campos de norma SMS.
+    """
+    info: Dict[str, Any] = {
+        "label": packet_name or "",
+        "frame_number": None,
+        "protocol": None,
+        "transport": None,
+    }
+    text_label = packet_name or ""
+    m = re.search(r"#(\d+)", text_label)
+    if m:
+        info["frame_number"] = int(m.group(1))
+    m = re.search(r"\[(.*?)\]", text_label)
+    if m:
+        inner = m.group(1).strip()
+        # Ej.: "SGsAP/DTAP/RP SCTP/29920->29920" o "GSMTAP UDP/4729"
+        parts = inner.rsplit(" ", 1)
+        if len(parts) == 2 and (
+            "/" in parts[1] or parts[1].startswith(("SCTP", "UDP", "TCP"))
+        ):
+            info["protocol"] = parts[0]
+            info["transport"] = parts[1]
+        else:
+            info["protocol"] = inner
+    else:
+        upper = text_label.strip().upper()
+        if upper.startswith("HEX STREAM"):
+            info["protocol"] = "Hex Stream"
+            info["transport"] = "TXT"
+        elif upper in ("PDU", "PDU-CLI"):
+            info["protocol"] = "PDU"
+            info["transport"] = "CLI" if upper == "PDU-CLI" else None
+        elif upper == "SMPP":
+            info["protocol"] = "SMPP"
+    if text_label.startswith("Paquete #") and info["frame_number"] is not None:
+        info["label"] = f"Paquete #{info['frame_number']}"
+    return info
+
+
+def _parse_validation_for(res: Dict[str, Any]) -> Dict[str, Any]:
+    pv = res.get("parse_validation") or {}
+    return {
+        "exact_length": pv.get("exact_length"),
+        "expected_bytes": pv.get("expected_bytes"),
+        "actual_bytes": pv.get("actual_bytes"),
+    }
+
+
+def _parse_only(value: Optional[str]) -> List[str]:
     if not value:
-        return "N/A"
-    value = value.strip()
-    if value.upper().startswith("N/A"):
-        return "N/A"
-    return value if value.lower().startswith("0x") else f"0x{value}"
+        return []
+    return [part.strip().upper() for part in str(value).split(",") if part.strip()]
 
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DOCX = ROOT / "docs" / "SMS_Formas_de_Envio_por_Campos_y_Mensaje_de_Prueba.docx"
-
-REF_TEXT = "mensaje de prueba"
-REF_SEPTETS = bytes.fromhex(
-    "6D 65 6E 73 61 6A 65 20 64 65 20 70 72 75 65 62 61"
-)
-REF_PACKED_7BIT = "ED B2 7B 1E 56 97 41 E4 32 08 2E AF 97 C5 61"
-FRAG1_PACKED = "ED B2 7B 1E 56 97 41"
-FRAG2_PACKED = "E4 32 08 2E AF 97 C5 61"
-REF_ASCII = "6D 65 6E 73 61 6A 65 20 64 65 20 70 72 75 65 62 61"
-REF_UCS2 = (
-    "00 6D 00 65 00 6E 00 73 00 61 00 6A 00 65 00 20 "
-    "00 64 00 65 00 20 00 70 00 72 00 75 00 65 00 62 00 61"
-)
-GPS_HEX = "62 21 51 21 43 65 80"
+def _vector_matches(vector: Optional[str], only: List[str]) -> bool:
+    if not only:
+        return True
+    v = (vector or "").upper()
+    return any(v.startswith(prefix) for prefix in only)
 
 
-def extract_paragraphs(path: Path) -> list[str]:
-    with zipfile.ZipFile(path) as zf:
-        xml = zf.read("word/document.xml").decode("utf-8")
-    out: list[str] = []
-    for raw in re.findall(r"<w:p[ >].*?</w:p>", xml, re.S):
-        text = "".join(
-            re.findall(r"<w:t(?:\s[^>]*)?>(.*?)</w:t>", raw, re.S)
-        )
-        text = html.unescape(text).strip()
-        if text:
-            out.append(text)
+def _resolve_jobs(value: Any, num_paths: int) -> int:
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        cpus = os.cpu_count() or 1
+        return max(1, min(cpus, max(1, num_paths), 8))
+    try:
+        jobs = int(value)
+    except Exception:
+        jobs = 1
+    return max(1, jobs)
+
+
+def _default_json_output_path(mode: str) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Path("results") / f"sms_{mode}_{stamp}.json"
+
+
+def _unique_output_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    stem, suffix = path.stem, path.suffix
+    counter = 2
+    while True:
+        candidate = path.with_name(f"{stem}_{counter}{suffix}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def _emit_json_payload(payload: Dict[str, Any], args: argparse.Namespace, mode: str) -> None:
+    """Guarda el resultado en JSON; no imprime resultados por stdout.
+
+    Con --output RUTA se usa esa ruta; sin ruta (o sin --output) se genera
+    results/sms_<modo>_YYYYMMDD_HHMMSS.json.
+    """
+    spec = getattr(args, "output", None)
+    generated = True
+    try:
+        if spec is None or not str(spec).strip():
+            path = _unique_output_path(_default_json_output_path(mode))
+        else:
+            raw = str(spec).strip()
+            p = Path(raw).expanduser()
+            if (p.exists() and p.is_dir()) or raw.endswith(("/", "\\")):
+                p.mkdir(parents=True, exist_ok=True)
+                path = _unique_output_path(p / _default_json_output_path(mode).name)
+            else:
+                path = p
+                generated = False
+        if generated and path.exists():
+            path = _unique_output_path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"[!] No se pudo guardar el JSON: {exc}", file=sys.stderr)
+        return
+    if getattr(sys.stderr, "isatty", lambda: False)():
+        print(f"[i] JSON guardado en: {path}", file=sys.stderr)
+
+
+def _run_metadata(args: argparse.Namespace) -> Dict[str, Any]:
+    return {"smsc_mode": getattr(args, "smsc", None)}
+
+
+def _tpdu_fields(res: Dict[str, Any], *, include_address: bool = True) -> Dict[str, Any]:
+    """Campos TPDU con nombres alineados a 3GPP TS 23.040 / 23.038."""
+    msg_type = res.get("type")
+    sender = res.get("sender") or ""
+    recipient = res.get("recipient") or ""
+    dcs_raw = res.get("dcs")
+    try:
+        dcs_int = int(str(dcs_raw), 16) if isinstance(dcs_raw, str) else int(dcs_raw or 0)
+    except Exception:
+        dcs_int = 0
+    dcs_info = classify_dcs(dcs_int)
+    out: Dict[str, Any] = {
+        "message_type": msg_type,  # TP-MTI (SMS-DELIVER/SUBMIT/STATUS-REPORT)
+        "tp_pid": res.get("pid"),   # TP-PID (Protocol Identifier)
+        "tp_dcs": res.get("dcs"),   # TP-DCS (Data Coding Scheme)
+        "tp_udl": res.get("udl"),   # TP-UDL (User Data Length)
+        "tp_udl_unit": "septets" if dcs_info.get("codec") == "7bit" else "octets",  # TS 23.040
+        "tp_udhi": bool(res.get("udhi")),  # TP-UDHI (User Data Header Indicator)
+    }
+    mr = res.get("mr")
+    if msg_type in ("SMS-SUBMIT", "SMS-STATUS-REPORT"):
+        out["tp_mr"] = mr  # TP-MR (Message Reference)
+    if msg_type == "SMS-DELIVER":
+        out["tp_sri"] = bool(res.get("srr_sri"))  # TP-SRI (Status Report Indication)
+    elif msg_type == "SMS-SUBMIT":
+        out["tp_srr"] = bool(res.get("srr_sri"))  # TP-SRR (Status Report Request)
+    elif msg_type == "SMS-STATUS-REPORT":
+        mms = res.get("mms")
+        out["tp_mms"] = None if mms is None else bool(mms)  # TP-MMS (More Messages to Send)
+    if include_address:
+        # Nombres normativos por rol (TS 23.040): OA=DELIVER, DA=SUBMIT, RA=STATUS-REPORT.
+        out["tp_oa"] = sender if msg_type == "SMS-DELIVER" else ""
+        out["tp_da"] = recipient if msg_type == "SMS-SUBMIT" else ""
+        out["tp_ra"] = recipient if msg_type == "SMS-STATUS-REPORT" else ""
+        sca = res.get("smsc")
+        out["sca"] = "" if sca in (None, "", "N/A") else sca  # TP-SC-Address (Service Centre)
     return out
 
 
-def parse_annex_a(paras: list[str]) -> list[tuple[str, list[str], str]]:
-    starts = [i for i, line in enumerate(paras) if line.startswith("Anexo A")]
-    ends = [i for i, line in enumerate(paras) if line.startswith("Anexo B")]
-    if not starts or not ends:
-        raise SystemExit("ERROR: no se encontraron los anexos A/B en el documento")
-    rows = paras[starts[-1] : ends[-1]]
-    cases: list[tuple[str, list[str], str]] = []
-    i = 0
-    while i < len(rows):
-        if (
-            i + 2 < len(rows)
-            and re.fullmatch(r"(?:[0-9A-Fa-f]{2} )+[0-9A-Fa-f]{2}", rows[i + 1])
-            and re.fullmatch(r"\d+|—", rows[i + 2])
-        ):
-            cases.append((rows[i], rows[i + 1].split(), rows[i + 2]))
-            i += 3
-        else:
-            i += 1
-    return cases
-
-
-def pack_septets(septets: bytes) -> str:
-    acc = 0
-    nbits = 0
-    out: list[int] = []
-    for s in septets:
-        acc |= s << nbits
-        nbits += 7
-        while nbits >= 8:
-            out.append(acc & 0xFF)
-            acc >>= 8
-            nbits -= 8
-    if nbits:
-        out.append(acc & 0xFF)
-    return " ".join(f"{b:02X}" for b in out)
-
-
-def decode_scts(hex_bytes: str) -> str:
-    b = bytes.fromhex(hex_bytes)
-    # Each octet carries two BCD digits: low nibble first, high nibble second.
-    digits = "".join(f"{x & 0x0F}{x >> 4}" for x in b[:6])
-    year, month, day, hour, minute, second = (
-        int(digits[i : i + 2]) for i in range(0, 12, 2)
-    )
-    tz_low = b[6] & 0x0F
-    tz_high = (b[6] >> 4) & 0x0F
-    sign = "-" if tz_low & 0x08 else "+"
-    tz_q = (tz_low & 0x07) * 10 + tz_high
-    tz_h, tz_m = divmod(tz_q * 15, 60)
-    return (
-        f"20{year:02d}-{month:02d}-{day:02d} "
-        f"{hour:02d}:{minute:02d}:{second:02d} {sign}{tz_h:02d}:{tz_m:02d}"
-    )
-
-
-# ----------------------------------------------------------------------
-# CLI
-# ----------------------------------------------------------------------
-
-TOOL_NAME = "sms_anomaly_detector"
-MAIN_TITLE = "SMS Anomaly Detector (V1 · V4/iMelody · A1 · A2 · A3 · A7 · A8 · C2 · C4)"
-
-
-def _anomaly_entries_from_result(packet_id: str, res: Dict[str, Any]) -> List[Dict[str, Any]]:
-    entries: List[Dict[str, Any]] = []
-    for a in res.get("anomalies", []):
-        entries.append({
-            "packet": packet_id,
-            "vector": a.get("vector", ""),
-            "details": a.get("details", ""),
-            "type": res.get("type"),
-            "pid": res.get("pid"),
-            "dcs": res.get("dcs"),
-            "correlated": False,
-        })
-    return entries
-
-
-def _correlation_entries(corr: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    entries: List[Dict[str, Any]] = []
-    for ca in corr:
-        entries.append({
-            "packet": ca.get("pdu_id", ""),
-            "vector": ca.get("vector", ""),
-            "details": ca.get("details", ""),
-            "type": None,
-            "pid": None,
-            "dcs": None,
-            "correlated": True,
-        })
-    return entries
-
-
-def _entries_summary(entries: List[Dict[str, Any]]) -> Dict[str, int]:
-    return {"total": len(entries)}
-
-
-def _print_extracted_item(info: Dict[str, Any], pal: common.Palette) -> None:
-    print("-" * 75)
-    print(f"{pal.bold('PACKET / PDU')}  : {info['packet']} [{info['type']}] -> Destino/Origen: {info['address']}")
-    print(f"{pal.bold('VECTOR CANAL')}  : {info['vector']}")
-    anomalies = info.get("anomalies") or []
-    if len(anomalies) > 1:
-        print(f"{pal.bold('ANOMALÍAS')}    : {len(anomalies)}")
-        for a in anomalies:
-            print(f"  - {a.get('vector', '')}")
-    print(f"{pal.bold('UBICACIÓN')}     : {info.get('location') or 'N/A'}")
-    print(f"{pal.bold('PAYLOAD HEX')}   : {_fmt_hex(info['covert_payload_hex'])}")
-    print(f"{pal.bold('PAYLOAD ASCII')} : '{info['covert_payload_ascii']}'")
-    visible = info.get('benign_text') or ''
-    if visible:
-        print(f"{pal.bold('TEXTO VISIBLE')} : \"{visible}\"")
-    else:
-        print(f"{pal.bold('TEXTO VISIBLE')} : N/A")
-    print("-" * 75 + "\n")
-
-
-def _print_correlation_stext(corr: List[Dict[str, Any]], pal: common.Palette) -> None:
-    if not corr:
-        return
-    print("=" * 75)
-    print(pal.cyan("      ANOMALÍAS POR CORRELACIÓN DE FLUJO"))
-    print("=" * 75)
-    for ca in corr:
-        print(f"- {ca['pdu_id']} -> {ca['vector']}")
-        print(f"  Detalle: {ca['details']}\n")
-
-
 def _has_extraction_finding(info: Dict[str, Any]) -> bool:
-    return bool(info.get("anomalies")) or bool(info.get("covert_payload_hex"))
+    analysis = info.get("analysis") or {}
+    return bool(info.get("anomalies")) or bool(analysis.get("covert_payload_hex"))
 
 
 def _resolve_capture_paths(args: argparse.Namespace) -> Tuple[Optional[List[Path]], Optional[Path], Optional[Path], Optional[str]]:
@@ -2582,76 +2628,6 @@ def _run_parallel_jobs(worker: Callable[[Any], Dict[str, Any]],
             yield paths[index], result
 
 
-def _analyze_detectar_capture(
-    path_str: str, smsc_mode: str, check_format: bool,
-    progress_callback: Optional[Callable[[int, int], None]] = None,
-) -> Dict[str, Any]:
-    path = Path(path_str)
-    if check_format:
-        fmt_error = common.capture_format_error(path)
-        if fmt_error:
-            return {"status": "error", "file": str(path), "error": fmt_error}
-    file_record: Dict[str, Any] = {
-        "path": str(path),
-        "pdus_analyzed": 0,
-        "anomalies": [],
-        "errors": [],
-        "summary": {},
-        "stats": {"packets_read": 0, "sms_candidates": 0},
-    }
-    file_detector = SMSAnomalyDetector(smsc_mode=smsc_mode)
-    stats = file_record["stats"]
-    try:
-        for p_id, item in iter_pcap_stream(str(path), progress_callback, stats):
-            if isinstance(item, dict):
-                res = file_detector.analyze_smpp_message(item, p_id)
-            else:
-                res = file_detector.analyze_pdu_bytes(item, p_id)
-            if "error" in res:
-                file_record["errors"].append({"packet": p_id, "error": res["error"]})
-                continue
-            file_record["pdus_analyzed"] += 1
-            file_record["anomalies"].extend(_anomaly_entries_from_result(p_id, res))
-        corr = file_detector.finalize_correlation()
-        if corr:
-            file_record["anomalies"].extend(_correlation_entries(corr))
-        file_record["summary"] = _entries_summary(file_record["anomalies"])
-    except Exception as exc:
-        return {"status": "error", "file": str(path), "error": str(exc)}
-    return {"status": "ok", "record": file_record}
-
-
-def _detectar_worker(task: Tuple[int, str, str, bool]) -> Dict[str, Any]:
-    index, path_str, smsc_mode, check_format = task
-    progress_cb = None
-    if _WORKER_PROGRESS_QUEUE is not None:
-        progress_cb = _worker_progress_callback(index)
-    return _analyze_detectar_capture(
-        path_str, smsc_mode, check_format, progress_cb)
-
-
-def _iter_detectar_results(
-    paths: List[Path], smsc_mode: str, is_folder_scan: bool, jobs: int,
-    progress: Optional[_ProgressReporter] = None,
-) -> Iterator[Tuple[Path, Dict[str, Any]]]:
-    if is_folder_scan and len(paths) > 1 and jobs > 1:
-        workers = min(jobs, len(paths), os.cpu_count() or 1)
-        tasks = [(i, str(p), smsc_mode, True) for i, p in enumerate(paths)]
-        yield from _run_parallel_jobs(
-            _detectar_worker, tasks, paths, workers, progress)
-        return
-    for index, path in enumerate(paths):
-        if progress is not None:
-            progress.set_active(index)
-        callback = None
-        if progress is not None and progress.enabled:
-            callback = lambda current, _total, idx=index: progress.update(idx, current)
-        yield path, _analyze_detectar_capture(
-            str(path), smsc_mode, is_folder_scan, callback)
-        if progress is not None:
-            progress.file_done(index)
-
-
 def _analyze_extraer_capture(
     path_str: str, smsc_mode: str, check_format: bool,
     progress_callback: Optional[Callable[[int, int], None]] = None,
@@ -2668,13 +2644,16 @@ def _analyze_extraer_capture(
     stats = {"packets_read": 0, "sms_candidates": 0}
     try:
         for p_name, item in iter_pcap_stream(str(path), progress_callback, stats):
+            meta = _parse_packet_label(p_name)
+            display = meta["label"]
             if isinstance(item, dict):
-                res = extractor.detector.analyze_smpp_message(item, p_name)
+                res = extractor.detector.analyze_smpp_message(item, display)
             else:
-                res = extractor.detector.analyze_pdu_bytes(item, p_name)
+                res = extractor.detector.analyze_pdu_bytes(item, display)
             info = extractor.build_info(res, p_name)
             if "error" in info:
-                parse_errors.append({"packet": p_name, "error": info["error"]})
+                parse_errors.append(
+                    {"frame_number": meta["frame_number"], "error": info["error"]})
                 continue
             analyzed_count += 1
             if _has_extraction_finding(info):
@@ -2724,260 +2703,54 @@ def _iter_extraer_results(
             progress.file_done(index)
 
 
-def _cli_detectar(args: argparse.Namespace) -> int:
-    out_mode = common.determine_output_mode(args)
-    pal = common.Palette(out_mode == common.OUTPUT_TEXT and common.colors_enabled())
-    detector = SMSAnomalyDetector(smsc_mode=args.smsc)
-
-    if args.pdu:
-        res = detector.analyze_pdu_hex(args.pdu, "PDU-CLI")
-        if "error" in res:
-            if out_mode == common.OUTPUT_JSON:
-                common.emit_json({
-                    "tool": TOOL_NAME,
-                    "mode": "detectar",
-                    "pdu": args.pdu,
-                    "result": None,
-                    "anomalies": [],
-                    "summary": {"total": 0},
-                    "errors": [res["error"]],
-                })
-            else:
-                print(f"[!] Error al analizar la PDU: {res['error']}", file=sys.stderr)
-            return 1
-        corr = detector.finalize_correlation()
-        entries = _anomaly_entries_from_result("PDU-CLI", res) + _correlation_entries(corr)
-        summary = _entries_summary(entries)
-        if out_mode == common.OUTPUT_JSON:
-            common.emit_json({
-                "tool": TOOL_NAME,
-                "mode": "detectar",
-                "pdu": args.pdu,
-                "result": {
-                    "type": res.get("type"),
-                    "smsc": res.get("smsc"),
-                    "sender": res.get("sender"),
-                    "recipient": res.get("recipient"),
-                    "pid": res.get("pid"),
-                    "dcs": res.get("dcs"),
-                    "udl": res.get("udl"),
-                },
-                "anomalies": entries,
-                "summary": summary,
-                "errors": [],
-            })
-        else:
-            print(f"\n{pal.cyan('=== INFORME DE ANÁLISIS PDU ===')}")
-            print(f"Tipo: {res.get('type')}, SMSC: {res.get('smsc')}, Emisor: {res.get('sender')}, Receptor: {res.get('recipient')}")
-            print(f"TP-PID: {res.get('pid')}, TP-DCS: {res.get('dcs')}, UDL: {res.get('udl')}")
-            if not entries:
-                print(pal.green("[+] No se detectaron anomalías en la PDU."))
-            for entry in entries:
-                print(f"\n{pal.red('[!]')} ANOMALÍA DETECTADA: {entry['vector']}")
-                print(f"    Detalle: {entry['details']}")
-        return 2 if entries else 0
-
-    paths, directory, single_file, error = _resolve_capture_paths(args)
-    if error or paths is None:
-        if out_mode == common.OUTPUT_JSON:
-            common.emit_json({
-                "tool": TOOL_NAME,
-                "mode": "detectar",
-                "directory": str(directory) if directory is not None else None,
-                "files": [],
-                "summary": {"files": 0, "files_with_findings": 0, "pdus_analyzed": 0,
-                            "anomalies_total": 0},
-                "errors": [error or "No se pudieron cargar capturas"],
-            })
-        else:
-            print(f"{pal.red('[!]')} {error}", file=sys.stderr)
-        return 1
-
-    is_folder_scan = single_file is None
-    if out_mode == common.OUTPUT_TEXT:
-        print(pal.cyan(MAIN_TITLE))
-        if is_folder_scan:
-            print(f"{pal.dim('Directorio:')} {directory}")
-        else:
-            print(f"{pal.dim('Archivo:')} {single_file}")
-        print()
-
-    jobs = getattr(args, "jobs", 1)
-    sequential_progress = not (is_folder_scan and len(paths) > 1 and jobs > 1)
-    progress = _ProgressReporter(
-        paths, _progress_enabled(args), sequential=sequential_progress)
-
-    file_records: List[Dict[str, Any]] = []
-    global_errors: List[Dict[str, str]] = []
-    files_analyzed = 0
-    total_pdus_analyzed = 0
-    files_with_findings = 0
-    total_anomalies = 0
-    shown_files = 0
-    total_packets_read = 0
-    total_sms_candidates = 0
-
-    try:
-        for path, result in _iter_detectar_results(
-                paths, args.smsc, is_folder_scan, jobs, progress):
-            if result.get("status") == "error":
-                global_errors.append({"file": result["file"], "error": result["error"]})
-                if out_mode == common.OUTPUT_TEXT:
-                    with progress.paused():
-                        print(f"{pal.red('[!]')} {path}: {result['error']}", file=sys.stderr)
-                continue
-            file_record = result["record"]
-            files_analyzed += 1
-            total_pdus_analyzed += file_record["pdus_analyzed"]
-            stats = file_record.get("stats") or {}
-            total_packets_read += int(stats.get("packets_read", 0))
-            total_sms_candidates += int(stats.get("sms_candidates", 0))
-            if file_record["anomalies"]:
-                files_with_findings += 1
-                total_anomalies += len(file_record["anomalies"])
-
-            has_content = bool(file_record["anomalies"] or file_record["errors"])
-            if out_mode == common.OUTPUT_JSON and has_content:
-                file_records.append(file_record)
-            if out_mode == common.OUTPUT_TEXT and has_content:
-                with progress.paused():
-                    shown_files += 1
-                    summary = file_record["summary"]
-                    print(f"{pal.cyan(path.name)} {pal.dim('—')} {file_record['pdus_analyzed']} PDUs, {summary['total']} anomalías")
-                    for parse_err in file_record["errors"]:
-                        print(f"  {pal.dim('[-]')} {parse_err['packet']}: Error de parseo - {parse_err['error']}")
-                    if file_record["anomalies"]:
-                        for entry in file_record["anomalies"]:
-                            print(
-                                f"  {pal.red('[!]')} {entry['packet']} -> {entry['vector']}: "
-                                f"{entry['details']}"
-                            )
-                    elif not file_record["errors"]:
-                        print(f"  {pal.green('✓')} Sin anomalías")
-                    print()
-    finally:
-        progress.finish()
-
-    if out_mode == common.OUTPUT_TEXT and shown_files == 0:
-        if total_pdus_analyzed == 0 and files_analyzed > 0:
-            print(pal.yellow("⚠ No se encontraron PDUs SMS en las capturas analizadas."))
-            print(pal.dim("  El detector busca GSMTAP (UDP/4729), SMPP (TCP/2775,3550) y SMS de señalización SS7/SIGTRAN (SCTP/M3UA/SCCP/TCAP/MAP) o DTAP/RP sobre BSSAP/RANAP/SGsAP."))
-        else:
-            print(pal.green("✓ Sin anomalías"))
-
-    summary_payload = {
-        "files": files_analyzed,
-        "files_with_findings": files_with_findings,
-        "pdus_analyzed": total_pdus_analyzed,
-        "anomalies_total": total_anomalies,
-        "packets_read": total_packets_read,
-        "sms_candidates": total_sms_candidates,
-    }
-
-    if out_mode == common.OUTPUT_JSON:
-        payload: Dict[str, Any] = {
-            "tool": TOOL_NAME,
-            "mode": "detectar",
-            "directory": str(directory) if is_folder_scan else None,
-            "files": file_records,
-            "summary": summary_payload,
-            "errors": global_errors,
-        }
-        if single_file is not None:
-            payload["file"] = str(single_file)
-        common.emit_json(payload)
-    else:
-        print(f"{pal.cyan('=== RESUMEN DE ANÁLISIS ===')}")
-        print(f"Archivos analizados: {summary_payload['files']}")
-        print(f"Archivos con hallazgos: {summary_payload['files_with_findings']}")
-        print(f"Paquetes leídos: {summary_payload['packets_read']}")
-        print(f"Candidatos SMS extraídos: {summary_payload['sms_candidates']}")
-        print(f"PDUs analizadas con éxito: {summary_payload['pdus_analyzed']}")
-        print(f"Anomalías totales registradas: {summary_payload['anomalies_total']}")
-
-    if global_errors:
-        return 1
-    return 2 if summary_payload["anomalies_total"] > 0 else 0
-
-
 def _cli_extraer(args: argparse.Namespace) -> int:
-    out_mode = common.determine_output_mode(args)
-    pal = common.Palette(out_mode == common.OUTPUT_TEXT and common.colors_enabled())
-    title = "EXTRACTOR FORENSE DE CARGAS OCULTAS EN SMS / GSM"
+    def _pdu_payload(items, correlation, errors, only):
+        payload = {
+            "tool": TOOL_NAME,
+            "schema_version": SCHEMA_VERSION,
+            "pdu": args.pdu,
+            "items": items,
+            "correlation": correlation,
+            "summary": {"files": 0, "files_with_findings": 0,
+                        "pdus_analyzed": 0 if errors else 1,
+                        "items": len(items),
+                        "correlated_anomalies": len(correlation)},
+            "metadata": _run_metadata(args),
+            "errors": errors,
+        }
+        if only:
+            payload["filter"] = only
+        return payload
 
     if args.pdu:
         extractor = CovertPayloadExtractor(smsc_mode=args.smsc)
+        only = _parse_only(getattr(args, "only", None))
         res = extractor.detector.analyze_pdu_hex(args.pdu, "PDU-CLI")
         info = extractor.build_info(res, "PDU-CLI")
         if "error" in info:
-            if out_mode == common.OUTPUT_JSON:
-                common.emit_json({
-                    "tool": TOOL_NAME,
-                    "mode": "extraer",
-                    "pdu": args.pdu,
-                    "items": [],
-                    "correlation": [],
-                    "summary": {"files": 0, "files_with_findings": 0,
-                                "pdus_analyzed": 0, "items": 0,
-                                "correlated_anomalies": 0},
-                    "errors": [info["error"]],
-                })
-            else:
-                print(f"{pal.dim('[-]')} PDU-CLI: Error - {info['error']}", file=sys.stderr)
+            _emit_json_payload(
+                _pdu_payload([], [], [info["error"]], only), args, "extraer")
             return 1
         corr = extractor.detector.finalize_correlation()
         items = [info] if _has_extraction_finding(info) else []
-        if out_mode == common.OUTPUT_JSON:
-            common.emit_json({
-                "tool": TOOL_NAME,
-                "mode": "extraer",
-                "pdu": args.pdu,
-                "items": items,
-                "correlation": corr,
-                "summary": {"files": 0, "files_with_findings": 0,
-                            "pdus_analyzed": 1, "items": len(items),
-                            "correlated_anomalies": len(corr)},
-                "errors": [],
-            })
-        else:
-            print("=" * 75)
-            print(pal.cyan(f"      {title} (PDU)"))
-            print("=" * 75)
-            if items:
-                _print_extracted_item(items[0], pal)
-            else:
-                print(pal.green("Sin hallazgos que extraer."))
-            _print_correlation_stext(corr, pal)
+        if only:
+            items = [
+                i for i in items
+                if _vector_matches((i.get("analysis") or {}).get("primary_vector"), only)
+                or any(_vector_matches(a.get("vector"), only) for a in i.get("anomalies", []))
+            ]
+            corr = [c for c in corr if _vector_matches(c.get("vector"), only)]
+        _emit_json_payload(_pdu_payload(items, corr, [], only), args, "extraer")
         return 0
 
     paths, directory, single_file, error = _resolve_capture_paths(args)
     if error or paths is None:
-        if out_mode == common.OUTPUT_JSON:
-            common.emit_json({
-                "tool": TOOL_NAME,
-                "mode": "extraer",
-                "directory": str(directory) if directory is not None else None,
-                "files": [],
-                "summary": {"files": 0, "files_with_findings": 0,
-                            "pdus_analyzed": 0, "items": 0,
-                            "correlated_anomalies": 0},
-                "errors": [error or "No se pudieron cargar capturas"],
-            })
-        else:
-            print(f"{pal.red('[!]')} {error}", file=sys.stderr)
+        print(f"[!] {error or 'No se pudieron cargar capturas'}", file=sys.stderr)
         return 1
 
     is_folder_scan = single_file is None
-    if out_mode == common.OUTPUT_TEXT:
-        print("=" * 75)
-        print(pal.cyan(f"      {title} (PCAP PDU)"))
-        print("=" * 75)
-        if is_folder_scan:
-            print(f"{pal.dim('[*]')} Carpeta analizada: {directory}\n")
-        else:
-            print(f"{pal.dim('[*]')} Archivo analizado: {single_file}\n")
-
-    jobs = getattr(args, "jobs", 1)
+    jobs = _resolve_jobs(getattr(args, "jobs", "auto"), len(paths))
+    only = _parse_only(getattr(args, "only", None))
     sequential_progress = not (is_folder_scan and len(paths) > 1 and jobs > 1)
     progress = _ProgressReporter(
         paths, _progress_enabled(args), sequential=sequential_progress)
@@ -2989,7 +2762,6 @@ def _cli_extraer(args: argparse.Namespace) -> int:
     files_with_findings = 0
     total_items = 0
     total_corr = 0
-    shown_files = 0
     total_packets_read = 0
     total_sms_candidates = 0
 
@@ -2998,13 +2770,19 @@ def _cli_extraer(args: argparse.Namespace) -> int:
                 paths, args.smsc, is_folder_scan, jobs, progress):
             if result.get("status") == "error":
                 global_errors.append({"file": result["file"], "error": result["error"]})
-                if out_mode == common.OUTPUT_TEXT:
-                    with progress.paused():
-                        print(f"{pal.red('[!]')} {path}: {result['error']}", file=sys.stderr)
                 continue
             file_record = result["record"]
             items = file_record["items"]
             corr = file_record["correlation"]
+            if only:
+                items = [
+                    i for i in items
+                    if _vector_matches((i.get("analysis") or {}).get("primary_vector"), only)
+                    or any(_vector_matches(a.get("vector"), only) for a in i.get("anomalies", []))
+                ]
+                corr = [c for c in corr if _vector_matches(c.get("vector"), only)]
+                file_record["items"] = items
+                file_record["correlation"] = corr
             parse_errors = file_record["errors"]
             analyzed_count = file_record["pdus_analyzed"]
             stats = file_record.get("stats") or {}
@@ -3016,28 +2794,10 @@ def _cli_extraer(args: argparse.Namespace) -> int:
             total_corr += len(corr)
             if items or corr:
                 files_with_findings += 1
-            has_content = bool(items or corr or parse_errors)
-            if out_mode == common.OUTPUT_JSON and has_content:
+            if items or corr or parse_errors:
                 file_records.append(file_record)
-
-            if out_mode == common.OUTPUT_TEXT and has_content:
-                with progress.paused():
-                    shown_files += 1
-                    print(f"{pal.cyan(path.name)} {pal.dim('—')} {analyzed_count} PDUs, {len(items)} items con hallazgos")
-                    for parse_err in parse_errors:
-                        print(f"  {pal.dim('[-]')} {parse_err['packet']}: Error - {parse_err['error']}")
-                    for info in items:
-                        _print_extracted_item(info, pal)
-                    _print_correlation_stext(corr, pal)
     finally:
         progress.finish()
-
-    if out_mode == common.OUTPUT_TEXT and shown_files == 0:
-        if total_pdus_analyzed == 0 and files_analyzed > 0:
-            print(pal.yellow("⚠ No se encontraron PDUs SMS en las capturas analizadas."))
-            print(pal.dim("  El detector busca GSMTAP (UDP/4729), SMPP (TCP/2775,3550) y SMS de señalización SS7/SIGTRAN (SCTP/M3UA/SCCP/TCAP/MAP) o DTAP/RP sobre BSSAP/RANAP/SGsAP."))
-        else:
-            print(pal.green("Sin hallazgos que extraer."))
 
     summary_payload = {
         "files": files_analyzed,
@@ -3049,120 +2809,30 @@ def _cli_extraer(args: argparse.Namespace) -> int:
         "sms_candidates": total_sms_candidates,
     }
 
-    if out_mode == common.OUTPUT_JSON:
-        payload = {
-            "tool": TOOL_NAME,
-            "mode": "extraer",
-            "directory": str(directory) if is_folder_scan else None,
-            "files": file_records,
-            "summary": summary_payload,
-            "errors": global_errors,
-        }
-        if single_file is not None:
-            payload["file"] = str(single_file)
-        common.emit_json(payload)
-    else:
-        print(f"Resumen: {summary_payload['files']} archivos · "
-              f"{summary_payload['packets_read']} paquetes · "
-              f"{summary_payload['pdus_analyzed']} PDUs · "
-              f"{summary_payload['items']} items extraídos · "
-              f"{summary_payload['correlated_anomalies']} correlaciones")
-
+    payload = {
+        "tool": TOOL_NAME,
+        "schema_version": SCHEMA_VERSION,
+        "directory": str(directory) if is_folder_scan else None,
+        "files": file_records,
+        "summary": summary_payload,
+        "metadata": _run_metadata(args),
+        "errors": global_errors,
+    }
+    if single_file is not None:
+        payload["file"] = str(single_file)
+    if only:
+        payload["filter"] = only
+    _emit_json_payload(payload, args, "extraer")
     return 1 if global_errors else 0
 
 
-def _cli_validar(args: argparse.Namespace) -> int:
-    out_mode = common.determine_output_mode(args)
-    if not args.docx.exists():
-        if out_mode == common.OUTPUT_JSON:
-            common.emit_json({
-                "tool": TOOL_NAME,
-                "mode": "validar",
-                "ok": False,
-                "cases": 0,
-                "checked": 0,
-                "errors": [f"no existe {args.docx}"],
-            })
-        else:
-            print(f"ERROR: no existe {args.docx}", file=sys.stderr)
-        return 2
-
-    paras = extract_paragraphs(args.docx)
-    full_text = "\n".join(paras)
-    errors: list[str] = []
-
-    packed = pack_septets(REF_SEPTETS)
-    if packed != REF_PACKED_7BIT:
-        errors.append(f"empaquetado 7-bit inesperado: {packed}")
-    if REF_PACKED_7BIT not in full_text:
-        errors.append("falta la codificación 7-bit de «mensaje de prueba»")
-    if FRAG1_PACKED not in full_text or FRAG2_PACKED not in full_text:
-        errors.append("faltan los fragmentos 7-bit de V2")
-    if pack_septets(REF_SEPTETS[:8]) != FRAG1_PACKED:
-        errors.append("fragmento 1 de V2 no coincide")
-    if pack_septets(REF_SEPTETS[8:]) != FRAG2_PACKED:
-        errors.append("fragmento 2 de V2 no coincide")
-    if REF_ASCII not in full_text:
-        errors.append("falta la codificación ASCII 8-bit de referencia")
-    if REF_UCS2 not in full_text:
-        errors.append("falta la codificación UCS-2 de referencia")
-
-    cases = parse_annex_a(paras)
-    if not cases:
-        errors.append("no se encontraron PDUs en el Anexo A")
-    checked = 0
-    for label, pdu, stated in cases:
-        total = len(pdu)
-        prefix = 1 if pdu[0] == "00" else 1 + int(pdu[0], 16)
-        tpdu = total - prefix
-        if stated.isdigit():
-            checked += 1
-            if int(stated) != tpdu:
-                errors.append(
-                    f"{label}: AT+CMGS={stated} pero la TPDU mide {tpdu} bytes"
-                )
-
-    scts = decode_scts(GPS_HEX)
-    if scts != "2026-12-15 12:34:56 +02:00":
-        errors.append(f"TP-SCTS decodifica como {scts}")
-    if "2026-12-15 12:34:56 +02:00" not in full_text:
-        errors.append("no aparece la marca TP-SCTS esperada en el documento")
-
-    if out_mode == common.OUTPUT_JSON:
-        common.emit_json({
-            "tool": TOOL_NAME,
-            "mode": "validar",
-            "ok": not errors,
-            "cases": len(cases),
-            "checked": checked,
-            "errors": errors,
-        })
-    elif errors:
-        print("FALLOS:", file=sys.stderr)
-        for e in errors:
-            print(f"  - {e}", file=sys.stderr)
-
-    if errors:
-        return 1
-
-    if out_mode != common.OUTPUT_JSON:
-        print(
-            f"OK: {len(cases)} PDUs del Anexo A revisadas "
-            f"({checked} con AT+CMGS), longitudes coherentes; "
-            "codificaciones de referencia y TP-SCTS verificados."
-        )
-    return 0
-
-
-def _cli_autotest(_args: argparse.Namespace) -> int:
-    return 0 if run_self_tests() else 1
-
-
-def _positive_jobs(value: str) -> int:
+def _parse_jobs(value: str):
+    if str(value).strip().lower() == "auto":
+        return "auto"
     try:
         jobs = int(value)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError("debe ser un entero positivo") from exc
+        raise argparse.ArgumentTypeError("debe ser un entero positivo o 'auto'") from exc
     if jobs < 1:
         raise argparse.ArgumentTypeError("debe ser mayor o igual que 1")
     return jobs
@@ -3178,68 +2848,30 @@ def _progress_enabled(args: argparse.Namespace) -> bool:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sms_anomaly_detector.py",
-        description="Sistema único de análisis forense de anomalías SMS/GSM (V1, V4/iMelody, A1, A2, A3, A7, A8, C2 y C4).",
+        description="Sistema único de extracción forense de anomalías SMS/GSM (V1, V4/iMelody, A1, A2, A3, A7, A8, C2 y C4).",
         epilog=(
             "Ejemplos:\n"
-            "  python scripts/sms_anomaly_detector.py detectar\n"
-            "  python scripts/sms_anomaly_detector.py detectar --dir capturas --json\n"
-            "  python scripts/sms_anomaly_detector.py detectar --pdu \"0041...\"\n"
+            "  python scripts/sms_anomaly_detector.py extraer\n"
             "  python scripts/sms_anomaly_detector.py extraer --dir capturas\n"
-            "  python scripts/sms_anomaly_detector.py validar --json\n"
-            "  python scripts/sms_anomaly_detector.py autotest\n\n"
+            "  python scripts/sms_anomaly_detector.py extraer --dir capturas --jobs auto\n"
+            "  python scripts/sms_anomaly_detector.py extraer --pdu \"0041...\" --smsc auto\n\n"
             "Notas:\n"
             "  - Si no se indica --dir ni --file, se analiza la carpeta capturas/.\n"
             "  - --file y --pdu están pensados para un único origen; --file es obsoleto.\n"
-            "  - Si no se pasa --json ni --no-json y la terminal es interactiva, se\n"
-            "    muestra un menú con flechas (JSON preseleccionado, Enter confirma).\n"
-            "    En pipes/tests no se pregunta y se usa texto.\n"
-            "  - En carpetas con varios archivos se analizan en paralelo (--jobs 2 por\n"
-            "    defecto; --jobs 1 fuerza el modo secuencial).\n"
+            "  - El resultado se guarda siempre en JSON en\n"
+            "    results/sms_extraer_YYYYMMDD_HHMMSS.json y no se imprime en consola.\n"
+            "    --output RUTA o --output CARPETA cambia el destino.\n"
+            "  - En carpetas con varios archivos se analizan en paralelo (--jobs auto\n"
+            "    por defecto; --jobs 1 fuerza el modo secuencial).\n"
+            "  - --only A1,C2,V4 filtra los hallazgos por prefijo de vector.\n"
             "  - El progreso (archivo/porcentaje) se muestra en stderr solo si la\n"
             "    terminal es interactiva; --progress lo fuerza y --no-progress lo\n"
-            "    oculta. Nunca se escribe en stdout, así que no rompe la salida JSON.\n"
-            "  - Códigos de salida: 0 sin anomalías, 2 con anomalías, 1 error.\n"
-            "    En validar: 0 correcto, 1 fallos, 2 falta el DOCX."
+            "    oculta.\n"
+            "  - Códigos de salida: 0 proceso correcto (con o sin hallazgos), 1 error."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = parser.add_subparsers(dest="command", required=True)
-
-    p_det = sub.add_parser(
-        "detectar",
-        help="analizar una carpeta de capturas, un archivo o una PDU hexadecimal",
-        description="Analiza capturas PCAP/PCAPNG, un archivo de PDUs o una PDU hexadecimal y muestra las anomalías detectadas.",
-        epilog=(
-            "Ejemplos:\n"
-            "  python scripts/sms_anomaly_detector.py detectar\n"
-            "  python scripts/sms_anomaly_detector.py detectar --dir capturas --json\n"
-            "  python scripts/sms_anomaly_detector.py detectar --dir capturas --jobs 2\n"
-            "  python scripts/sms_anomaly_detector.py detectar --pdu \"0041...\" --smsc auto\n\n"
-            "Notas:\n"
-            "  - El progreso (archivo/porcentaje) se muestra en stderr solo si la\n"
-            "    terminal es interactiva; --progress lo fuerza y --no-progress lo oculta.\n\n"
-            "Códigos de salida: 0 sin anomalías, 2 con anomalías, 1 error."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    src_det = p_det.add_mutually_exclusive_group()
-    src_det.add_argument("--dir", "-d", "--carpeta", dest="directory",
-                         help="Carpeta con archivos .pcap/.pcapng (por defecto capturas/)")
-    src_det.add_argument("--file", "-f", dest="file",
-                         help="[Obsoleto] Un único archivo .pcap, .pcapng o .txt con PDUs Hex")
-    p_det.add_argument("--pdu", "-p", help="Cadena PDU hexadecimal individual")
-    p_det.add_argument("--smsc", choices=["auto", "yes", "no"], default="auto",
-                       help="Modo de prefijo SMSC: auto (por defecto), yes o no")
-    p_det.add_argument("--jobs", "-j", type=_positive_jobs, default=2, metavar="N",
-                       help="Archivos a analizar en paralelo (por defecto 2; 1 = secuencial)")
-    prog_det = p_det.add_mutually_exclusive_group()
-    prog_det.add_argument("--progress", dest="progress", action="store_true",
-                          help="Mostrar el progreso en stderr aunque no sea una terminal interactiva")
-    prog_det.add_argument("--no-progress", dest="progress", action="store_false",
-                          help="Ocultar la línea de progreso")
-    p_det.set_defaults(progress=None)
-    common.add_output_format_args(p_det)
-    p_det.set_defaults(handler=_cli_detectar)
 
     p_ext = sub.add_parser(
         "extraer",
@@ -3248,13 +2880,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         epilog=(
             "Ejemplos:\n"
             "  python scripts/sms_anomaly_detector.py extraer\n"
-            "  python scripts/sms_anomaly_detector.py extraer --dir capturas --json\n"
-            "  python scripts/sms_anomaly_detector.py extraer --dir capturas --jobs 2\n"
+            "  python scripts/sms_anomaly_detector.py extraer --dir capturas\n"
+            "  python scripts/sms_anomaly_detector.py extraer --dir capturas --jobs auto\n"
+            "  python scripts/sms_anomaly_detector.py extraer --dir capturas --only V4\n"
             "  python scripts/sms_anomaly_detector.py extraer --pdu \"0041...\" --smsc auto\n\n"
             "Notas:\n"
+            "  - --only acepta prefijos/IDs separados por comas (ej. A1,C2,V4) y filtra\n"
+            "    los items/hallazgos; los totales analizados se conservan.\n"
+            "  - El resultado se guarda siempre en JSON en\n"
+            "    results/sms_extraer_YYYYMMDD_HHMMSS.json sin imprimirlo en consola;\n"
+            "    --output RUTA o --output CARPETA cambia el destino.\n"
+            "  - El JSON incluye frame_number, protocol, transport, tpdu,\n"
+            "    parse_validation (exact_length, expected_bytes, actual_bytes),\n"
+            "    analysis y anomalies.\n"
             "  - El progreso (archivo/porcentaje) se muestra en stderr solo si la\n"
             "    terminal es interactiva; --progress lo fuerza y --no-progress lo oculta.\n\n"
-            "Códigos de salida: 0 sin hallazgos, 2 con hallazgos, 1 error."
+            "Códigos de salida: 0 proceso correcto (con o sin hallazgos), 1 error."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -3266,43 +2907,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ext.add_argument("--pdu", "-p", help="PDU hexadecimal individual (opcional)")
     p_ext.add_argument("--smsc", choices=["auto", "yes", "no"], default="auto",
                        help="Modo de prefijo SMSC para --pdu: auto (por defecto), yes o no")
-    p_ext.add_argument("--jobs", "-j", type=_positive_jobs, default=2, metavar="N",
-                       help="Archivos a analizar en paralelo (por defecto 2; 1 = secuencial)")
+    p_ext.add_argument("--jobs", "-j", type=_parse_jobs, default="auto", metavar="N|auto",
+                       help="Archivos a analizar en paralelo: N o auto (por defecto auto; 1 = secuencial)")
+    p_ext.add_argument("--only", default=None, metavar="IDS",
+                       help="Filtrar hallazgos por prefijo de vector (ej. A1,C2,V4)")
+    p_ext.add_argument("--output", "-o", nargs="?", const="", default=None, metavar="RUTA",
+                       help="Ruta/carpeta del JSON guardado (por defecto results/sms_extraer_<timestamp>.json)")
     prog_ext = p_ext.add_mutually_exclusive_group()
     prog_ext.add_argument("--progress", dest="progress", action="store_true",
                           help="Mostrar el progreso en stderr aunque no sea una terminal interactiva")
     prog_ext.add_argument("--no-progress", dest="progress", action="store_false",
                           help="Ocultar la línea de progreso")
     p_ext.set_defaults(progress=None)
-    common.add_output_format_args(p_ext)
     p_ext.set_defaults(handler=_cli_extraer)
-
-    p_val = sub.add_parser(
-        "validar",
-        help="validar las PDUs del DOCX técnico",
-        description="Valida las 29 PDUs del Anexo A, las codificaciones de «mensaje de prueba» y la marca TP-SCTS del DOCX técnico.",
-        epilog=(
-            f"DOCX por defecto: {DEFAULT_DOCX.relative_to(ROOT).as_posix() if DEFAULT_DOCX.is_relative_to(ROOT) else DEFAULT_DOCX}\n\n"
-            "Códigos de salida: 0 correcto, 1 fallos de validación, 2 falta el DOCX."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    p_val.add_argument("--docx", type=Path, default=DEFAULT_DOCX,
-                       help="Ruta al documento técnico .docx (por defecto el de docs/)")
-    common.add_output_format_args(p_val)
-    p_val.set_defaults(handler=_cli_validar)
-
-    p_test = sub.add_parser(
-        "autotest",
-        help="ejecutar las pruebas internas del detector",
-        description="Ejecuta las pruebas internas de todas las reglas (V1, V4, A1, A2, A3, A7, A8, C2 y C4). La salida es siempre texto.",
-        epilog="Códigos de salida: 0 todas las pruebas OK, 1 alguna prueba falló.",
-    )
-    p_test.set_defaults(handler=_cli_autotest)
 
     args = parser.parse_args(argv)
     return args.handler(args)
 
 
 if __name__ == "__main__":
+    # Necesario en ejecutables PyInstaller que usan ProcessPoolExecutor en Windows.
+    multiprocessing.freeze_support()
     raise SystemExit(main())
